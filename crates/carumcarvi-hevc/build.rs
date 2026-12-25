@@ -106,6 +106,9 @@ fn main() {
     }
 
     if is_x86_64 {
+        if !is_msvc {
+            build.flag("-msse4.1");
+        }
         for source in ["sse", "sse-dct", "sse-deblk", "sse-intrapred", "sse-motion"] {
             build.file(libde265_dir.join("x86").join(format!("{source}.cc")));
         }

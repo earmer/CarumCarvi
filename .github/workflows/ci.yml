@@ -5,35 +5,129 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: v0.1.1
 
 jobs:
-  test-session:
-    name: Test session (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+  windows-release:
+    name: Build & publish Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test session library (Windows x64)
+        run: cargo test -p carumcarvi-session
+      - name: Build portable Windows x64 release
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release -p carumcarvi
+      - name: Package portable Windows x64 ZIP
+        shell: pwsh
+        run: |
+          $version = "0.1.1"
+          $stage = "dist/carumcarvi-$version-windows-x64"
+          $zip = "dist/carumcarvi-$version-windows-x64.zip"
+          Remove-Item -Recurse -Force dist -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path "$stage/licenses" | Out-Null
+          Copy-Item "target/release/carumcarvi.exe" "$stage/carumcarvi.exe"
+          Copy-Item "assets/carumcarvi.ico" "$stage/carumcarvi.ico"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+          Copy-Item "NOTICE" "$stage/NOTICE"
+          Copy-Item "README.md" "$stage/README.md"
+          Copy-Item "licenses/*" "$stage/licenses/"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          "$hash  carumcarvi-$version-windows-x64.zip" | Out-File -Encoding ascii "$zip.sha256"
+          Write-Host "Executable size: $((Get-Item "$stage/carumcarvi.exe").Length) bytes"
+          Write-Host "Archive size: $((Get-Item $zip).Length) bytes"
+          Write-Host "SHA-256: $hash"
+      - name: Smoke-test packaged executable launch
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path "dist/carumcarvi-0.1.1-windows-x64/carumcarvi.exe"
+          $proc = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 3
+          if ($proc.HasExited) {
+            Write-Error "Packaged carumcarvi.exe exited immediately with code $($proc.ExitCode)"
+            exit 1
+          }
+          Write-Host "SUCCESS: carumcarvi.exe stayed running (PID $($proc.Id))"
+          Stop-Process -Id $proc.Id -Force
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: carumcarvi-windows-x64
+          path: |
+            dist/carumcarvi-0.1.1-windows-x64.zip
+            dist/carumcarvi-0.1.1-windows-x64.zip.sha256
+      - name: Publish Windows ZIP to v0.1.1 release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh release upload "${{ env.RELEASE_TAG }}" `
+            "dist/carumcarvi-0.1.1-windows-x64.zip" `
+            "dist/carumcarvi-0.1.1-windows-x64.zip.sha256" `
+            --clobber
+
+  linux-release:
+    name: Build & publish Linux x64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-xkb-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libfreetype-dev libasound2-dev pkg-config
+      - name: Test session library (Linux x64)
+        run: cargo test -p carumcarvi-session
+      - name: Build Linux x64 release
+        run: cargo build --release -p carumcarvi
+      - name: Package Linux x64 tarball
+        run: |
+          version="0.1.1"
+          stage="dist/carumcarvi-$version-linux-x64"
+          arc="dist/carumcarvi-$version-linux-x64.tar.gz"
+          rm -rf dist && mkdir -p "$stage/licenses"
+          cp target/release/carumcarvi "$stage/carumcarvi"
+          chmod +x "$stage/carumcarvi"
+          cp assets/carumcarvi.svg "$stage/carumcarvi.svg"
+          cp LICENSE NOTICE README.md "$stage/"
+          cp licenses/* "$stage/licenses/"
+          tar -C "$stage" -czf "$arc" .
+          (cd dist && sha256sum "carumcarvi-$version-linux-x64.tar.gz" > "carumcarvi-$version-linux-x64.tar.gz.sha256")
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: carumcarvi-linux-x64
+          path: |
+            dist/carumcarvi-0.1.1-linux-x64.tar.gz
+            dist/carumcarvi-0.1.1-linux-x64.tar.gz.sha256
+      - name: Publish Linux tarball to v0.1.1 release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ env.RELEASE_TAG }}" \
+            "dist/carumcarvi-0.1.1-linux-x64.tar.gz" \
+            "dist/carumcarvi-0.1.1-linux-x64.tar.gz.sha256" \
+            --clobber
+
+  test-macos:
+    name: Test session (macos-latest)
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p carumcarvi-session
       - run: cargo test -p carumcarvi-session --no-default-features
-
-  build-app:
-    name: Build app (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxcb-xkb-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libfreetype-dev libasound2-dev pkg-config
-      - run: cargo build --release -p carumcarvi

@@ -449,13 +449,15 @@ fn run_standard_session(
             return;
         }
     };
+    let shared_writer = Arc::new(std::sync::Mutex::new(stream));
+    let reader_tx = shared_writer.clone();
+    let shutdown_handle = reader_writer;
 
     // Dedicated blocking reader thread: never drops or misaligns partial RFB messages.
     let reader_thread = thread::Builder::new()
         .name("carumcarvi-rfb-read".into())
         .spawn(move || {
             let mut reader = BufReader::with_capacity(64 * 1024, read_stream);
-            let mut write_req = reader_writer;
             let mut decoder = Decoder::new(initial_size);
             let mut frame_size = initial_size;
             let mut last_emit = Instant::now() - Duration::from_millis(32);
@@ -491,7 +493,11 @@ fn run_standard_session(
                                 break;
                             }
                         }
-                        if request_update(&mut write_req, frame_size, !resized).is_err() {
+                        let req_res = reader_tx
+                            .lock()
+                            .map_err(|_| Error::new(ErrorKind::ConnectionLost))
+                            .and_then(|mut w| request_update(&mut *w, frame_size, !resized));
+                        if req_res.is_err() {
                             break;
                         }
                     }
@@ -503,7 +509,9 @@ fn run_standard_session(
                         }
                         ClipboardPacket::RequestText => {
                             if clip_enabled {
-                                let _ = clipboard::write_request_text(&mut write_req);
+                                if let Ok(mut w) = reader_tx.lock() {
+                                    let _ = clipboard::write_request_text(&mut *w);
+                                }
                             }
                         }
                         ClipboardPacket::Text(text) => {
@@ -524,7 +532,11 @@ fn run_standard_session(
                     },
                     Ok(ServerMessage::Other) => {}
                     Err(err) if *err.kind() == ErrorKind::TimedOut => {
-                        if request_update(&mut write_req, frame_size, true).is_err() {
+                        let req_res = reader_tx
+                            .lock()
+                            .map_err(|_| Error::new(ErrorKind::ConnectionLost))
+                            .and_then(|mut w| request_update(&mut *w, frame_size, true));
+                        if req_res.is_err() {
                             break;
                         }
                     }
@@ -535,20 +547,28 @@ fn run_standard_session(
                                 error,
                             });
                         }
-                        let _ = write_req.shutdown(Shutdown::Both);
+                        if let Ok(w) = reader_tx.lock() {
+                            let _ = w.shutdown(Shutdown::Both);
+                        }
                         return;
                     }
                 }
             }
-            let _ = write_req.shutdown(Shutdown::Both);
+            if let Ok(w) = reader_tx.lock() {
+                let _ = w.shutdown(Shutdown::Both);
+            }
         })
         .ok();
 
-    // Writer / command loop: sends input immediately without waiting on framebuffer decode.
+    // Writer / command loop: serialized through shared_writer so frames never interleave.
     while !cancelled.load(Ordering::Relaxed) {
         match cmd_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(ClientCommand::Input(input_cmd)) => {
-                if input_cmd.write(&mut stream).is_err() {
+                let res = shared_writer
+                    .lock()
+                    .map_err(|_| Error::new(ErrorKind::ConnectionLost))
+                    .and_then(|mut w| input_cmd.write(&mut *w));
+                if res.is_err() {
                     break;
                 }
             }
@@ -571,20 +591,29 @@ fn run_standard_session(
                         buttons: btn,
                     };
                     let release = InputCommand::Pointer { x, y, buttons: 0 };
-                    if press.write(&mut stream).is_err() || release.write(&mut stream).is_err() {
+                    let res = shared_writer
+                        .lock()
+                        .map_err(|_| Error::new(ErrorKind::ConnectionLost))
+                        .and_then(|mut w| {
+                            press.write(&mut *w)?;
+                            release.write(&mut *w)
+                        });
+                    if res.is_err() {
                         break;
                     }
                 }
             }
             Ok(ClientCommand::SendCommandTab) => {
-                let mut failed = false;
-                for ev in input::command_tab_sequence() {
-                    if ev.write(&mut stream).is_err() {
-                        failed = true;
-                        break;
-                    }
-                }
-                if failed {
+                let res = shared_writer
+                    .lock()
+                    .map_err(|_| Error::new(ErrorKind::ConnectionLost))
+                    .and_then(|mut w| {
+                        for ev in input::command_tab_sequence() {
+                            ev.write(&mut *w)?;
+                        }
+                        Ok(())
+                    });
+                if res.is_err() {
                     break;
                 }
             }
@@ -593,7 +622,9 @@ fn run_standard_session(
                     c.set_enabled(enabled);
                 }
                 if enabled {
-                    let _ = clipboard::write_caps(&mut stream);
+                    if let Ok(mut w) = shared_writer.lock() {
+                        let _ = clipboard::write_caps(&mut *w);
+                    }
                 }
             }
             Ok(ClientCommand::LocalClipboardText(text)) => {
@@ -602,7 +633,9 @@ fn run_standard_session(
                     .ok()
                     .and_then(|mut c| c.prepare_send(&text).map(|t| (t, c.supports_utf8())));
                 if let Some((to_send, utf8)) = send_payload {
-                    let _ = clipboard::write_text(&mut stream, &to_send, utf8);
+                    if let Ok(mut w) = shared_writer.lock() {
+                        let _ = clipboard::write_text(&mut *w, &to_send, utf8);
+                    }
                 }
             }
             Ok(ClientCommand::Disconnect) => break,
@@ -613,7 +646,7 @@ fn run_standard_session(
     }
 
     cancelled.store(true, Ordering::Relaxed);
-    let _ = stream.shutdown(Shutdown::Both);
+    let _ = shutdown_handle.shutdown(Shutdown::Both);
     if let Some(t) = reader_thread {
         let _ = t.join();
     }

@@ -23,4 +23,7 @@ pub use profiles::{ConnectionProfile, load_profiles, save_profiles};
 pub use rfb::{CursorImage, ServerInfo};
 pub use session::{
     BitratePreset, ClientCommand, SessionEvent, SessionHandle, SessionMode, SessionStats,
+    format_bps,
 };
+#[cfg(feature = "hps")]
+pub use session::BitrateSnapshot;

@@ -298,6 +298,112 @@ pub struct Decoder {
     trace: Option<EncodingTrace>,
 }
 
+/// State-preserving cancelable reader for Standard RFB framing.
+///
+/// Once the first byte of an RFB message has been consumed (`in_message == true`),
+/// socket timeouts (`TimedOut` / `WouldBlock`) are retried transparently until the
+/// full message completes, `cancelled` is raised, or `stall_timeout` expires.
+/// It is therefore impossible for a mid-message timeout to leave the parser misaligned.
+pub struct CancelableReader<'a, R: Read> {
+    inner: &'a mut R,
+    cancelled: &'a AtomicBool,
+    pub in_message: bool,
+    stall_timeout: Duration,
+    idle_deadline: Option<Instant>,
+}
+
+impl<'a, R: Read> CancelableReader<'a, R> {
+    pub fn new(inner: &'a mut R, cancelled: &'a AtomicBool, stall_timeout: Duration) -> Self {
+        Self {
+            inner,
+            cancelled,
+            in_message: false,
+            stall_timeout,
+            idle_deadline: None,
+        }
+    }
+
+    /// Reads the message type byte with timeout returning `ErrorKind::TimedOut` cleanly
+    /// when the connection is simply idle (NOT mid-message).
+    pub fn begin_message(&mut self) -> Result<u8> {
+        self.in_message = false;
+        self.idle_deadline = None;
+        let mut b = [0u8; 1];
+        loop {
+            if self.cancelled.load(Ordering::Relaxed) {
+                return Err(Error::new(ErrorKind::Cancelled));
+            }
+            match self.inner.read(&mut b) {
+                Ok(0) => return Err(Error::new(ErrorKind::ConnectionLost)),
+                Ok(_) => {
+                    self.in_message = true;
+                    self.idle_deadline = Some(Instant::now() + self.stall_timeout);
+                    return Ok(b[0]);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Err(Error::new(ErrorKind::TimedOut));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Error::from(e)),
+            }
+        }
+    }
+
+    pub fn end_message(&mut self) {
+        self.in_message = false;
+        self.idle_deadline = None;
+    }
+}
+
+impl<R: Read> Read for CancelableReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.cancelled.load(Ordering::Relaxed) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "cancelled",
+                ));
+            }
+            match self.inner.read(buf) {
+                Ok(0) => return Ok(0),
+                Ok(n) => {
+                    if self.in_message {
+                        self.idle_deadline = Some(Instant::now() + self.stall_timeout);
+                    }
+                    return Ok(n);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    if !self.in_message {
+                        return Err(e);
+                    }
+                    if self
+                        .idle_deadline
+                        .is_some_and(|d| Instant::now() >= d)
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "stalled mid-message",
+                        ));
+                    }
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 impl Decoder {
     pub fn new(size: Extent) -> Self {
         Self {
@@ -314,8 +420,32 @@ impl Decoder {
         self
     }
 
+    /// Reads one complete RFB message using a `CancelableReader` so timeouts
+    /// between messages are reported as `ErrorKind::TimedOut` (idle), while
+    /// timeouts *mid-message* retry until the message completes or stalls out.
+    pub fn read_message_cancelable(
+        &mut self,
+        reader: &mut CancelableReader<'_, impl Read>,
+        clipboard_shared: bool,
+    ) -> Result<ServerMessage> {
+        let msg_type = reader.begin_message()?;
+        let res = self.read_message_body(msg_type, reader, clipboard_shared);
+        reader.end_message();
+        res
+    }
+
     pub fn read_message(&mut self, reader: &mut impl Read, clipboard_shared: bool) -> Result<ServerMessage> {
-        match byte(reader)? {
+        let msg_type = byte(reader)?;
+        self.read_message_body(msg_type, reader, clipboard_shared)
+    }
+
+    fn read_message_body(
+        &mut self,
+        msg_type: u8,
+        reader: &mut impl Read,
+        clipboard_shared: bool,
+    ) -> Result<ServerMessage> {
+        match msg_type {
             0 => self.update(reader),
             1 => {
                 skip(reader, 1)?;

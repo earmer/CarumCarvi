@@ -32,11 +32,11 @@ use crate::{
     rfb::ServerInfo,
 };
 
-use abr::{AbrMode, AdaptiveBitrate};
+use abr::{AbrAction, AdaptiveBitrate, BitratePreset, BitrateSnapshot};
 use control::{Channel, Notice};
 use crypto::{Packet, Srtcp, Srtp, SrtpSender};
 use offers::Offers;
-use rtp::Assembler;
+use rtp::{Assembler, RtcpTracker};
 
 /// How long decoded pictures may disagree with the Mac's canvas while a resolution
 /// change settles before the decoder, then the session, is treated as faulty.
@@ -135,6 +135,7 @@ pub struct Client {
     heartbeat: SrtpSender,
     decoder: carumcarvi_hevc::Decoder,
     assembler: Assembler,
+    rtcp: RtcpTracker,
     scaled: Extent,
     backing: Extent,
     encoded: Extent,
@@ -164,11 +165,11 @@ pub struct Client {
 impl Client {
     /// Authenticates with Apple RFB 3.889 + RSA-1 (type 33), establishes encrypted
     /// control (`enc1103`), negotiates a single-picture 60 fps HEVC stream with
-    /// audio disabled and adaptive bitrate (`AbrMode`), and binds SRTP/SRTCP UDP sockets.
+    /// audio disabled and adaptive bitrate (`BitratePreset`), and binds SRTP/SRTCP UDP sockets.
     pub fn open(
         mut stream: TcpStream,
         credentials: &Credentials,
-        abr_mode: AbrMode,
+        preset: BitratePreset,
     ) -> Result<Self> {
         let peer = stream.peer_addr()?;
         let local = stream.local_addr()?;
@@ -185,10 +186,7 @@ impl Client {
         let (mut channel, info) = Channel::bootstrap(stream, &key)?;
         drop(key);
 
-        let initial_bps = match abr_mode {
-            AbrMode::Adaptive => 0,
-            AbrMode::Fixed(bps) => bps,
-        };
+        let initial_bps = preset.bps();
         let offers = Offers::new(false, initial_bps)?;
         let configuration = offers.configuration(true)?;
 
@@ -246,6 +244,7 @@ impl Client {
             heartbeat,
             decoder,
             assembler: Assembler::new(),
+            rtcp: RtcpTracker::default(),
             scaled,
             backing,
             encoded: canvas,
@@ -269,38 +268,37 @@ impl Client {
             alternate_bank: false,
             video_started: now,
             latest_frame: None,
-            abr: AdaptiveBitrate::new(abr_mode, now),
+            abr: AdaptiveBitrate::new(preset, now),
         })
     }
 
-    pub fn set_abr_mode(&mut self, mode: AbrMode) -> Result<()> {
-        if let Some(bps) = self.abr.set_mode(mode, Instant::now()) {
+    pub fn set_bitrate_preset(&mut self, preset: BitratePreset) -> Result<()> {
+        if let Some(bps) = self.abr.set_preset(preset, Instant::now()) {
             self.renegotiate_bitrate(bps)?;
         }
         Ok(())
     }
 
-    pub fn bitrate_kbps(&self) -> u32 {
-        self.abr.measured_kbps()
+    pub fn bitrate_snapshot(&self) -> BitrateSnapshot {
+        self.abr.snapshot()
     }
 
-    pub fn fps(&self) -> u32 {
-        self.abr.measured_fps()
-    }
-
-    pub fn tier_label(&self) -> &'static str {
-        self.abr.tier_label()
-    }
-
+    /// Sends an updated `0x1c` offer with the new `kind=0` bitrate cap.
+    /// Prepares the new offer BEFORE swapping active state so a failure never
+    /// discards a working stream. Preserves the existing HEVC decoder instance
+    /// (requesting a clean keyframe instead of tearing down `libde265`).
     fn renegotiate_bitrate(&mut self, bps: u32) -> Result<()> {
-        let offers = Offers::with_bank(self.alternate_bank, false, bps)?;
-        let configuration = offers.configuration(true)?;
-        self.offers = offers;
-        self.configuration = configuration;
+        let new_offers = Offers::with_bank(self.alternate_bank, false, bps)?;
+        let new_configuration = new_offers.configuration(true)?;
+        // Send before replacing local keys; if control write fails, current stream stays intact.
+        self.channel.send(&new_configuration)?;
+        self.offers = new_offers;
+        self.configuration = new_configuration;
         self.receiver = Srtp::new(&self.offers.video_receive);
         self.feedback = Srtcp::new(&self.offers.video_send);
         self.heartbeat = SrtpSender::new(&self.offers.audio_send, self.offers.audio_ssrc);
         self.assembler.reset();
+        self.rtcp.reset();
         self.selected = None;
         self.highest = 0;
         self.candidates.clear();
@@ -308,8 +306,7 @@ impl Client {
         self.candidate_bytes = 0;
         self.selection_at = Instant::now() + Duration::from_millis(250);
         self.need_keyframe = true;
-        self.decoder = carumcarvi_hevc::Decoder::new().map_err(failed)?;
-        self.channel.send(&self.configuration)
+        Ok(())
     }
 
     pub fn shutdown(&self) {
@@ -389,6 +386,9 @@ impl Client {
         if let Some(selected) = self.selected {
             if packet.ssrc == selected {
                 self.highest = self.highest.max(packet.index);
+                self.rtcp
+                    .record_rtp(packet.index, packet.timestamp, now, self.started);
+                self.abr.record_jitter_ms(self.rtcp.jitter_ms());
                 self.assembler.push(packet, now)?;
             } else if self.last_frame.elapsed() > Duration::from_secs(2) {
                 self.selected = None;
@@ -398,6 +398,7 @@ impl Client {
                 self.counts.clear();
                 self.candidate_bytes = 0;
                 self.assembler.reset();
+                self.rtcp.reset();
                 self.recovery()?;
             }
         } else {
@@ -414,7 +415,7 @@ impl Client {
     }
 
     fn alternate_proposal(&mut self, now: Instant) -> Result<()> {
-        self.offers = Offers::with_bank(true, false, self.abr.current_bps())?;
+        self.offers = Offers::with_bank(true, false, self.abr.negotiated_cap_bps())?;
         self.configuration = self.offers.configuration(true)?;
         self.receiver = Srtp::new(&self.offers.video_receive);
         self.feedback = Srtcp::new(&self.offers.video_send);
@@ -519,7 +520,9 @@ impl Client {
             match self.video_socket.recv_from(&mut buffer) {
                 Ok((length, peer)) if peer == self.video_peer => {
                     self.abr.record_packet(length);
-                    if length >= 2 && !(192..=223).contains(&buffer[1]) {
+                    if length >= 2 && (192..=223).contains(&buffer[1]) {
+                        self.rtcp.record_sender_report(&buffer[..length], now);
+                    } else if length >= 2 {
                         self.media(&buffer[..length], now)?;
                     }
                 }
@@ -577,14 +580,20 @@ impl Client {
             self.request_keyframe()?;
         }
 
-        if self.last_feedback.elapsed() >= Duration::from_secs(1) {
+        // Send truthful RFC 3550 Receiver Reports every 500 ms so macOS Screen Sharing's
+        // native encoder adaptation sees real loss, jitter, and LSR/DLSR without restarting.
+        if self.last_feedback.elapsed() >= Duration::from_millis(500) {
             send_udp(&self.video_socket, self.video_peer, &[0])?;
             self.channel.send(&[3, 1, 0, 0, 0, 0, 0, 1, 0, 1])?;
             let mut report = rtp::sender_report(self.offers.video_ssrc)?;
-            report.extend_from_slice(&rtp::report(
+            report.extend_from_slice(&self.rtcp.build_report(
                 self.offers.video_ssrc,
-                self.selected.map(|ssrc| (ssrc, self.highest)),
+                self.selected,
+                now,
             ));
+            if self.rtcp.interval_lost > 0 {
+                self.abr.record_loss(self.rtcp.interval_lost);
+            }
             let protected = self.feedback.protect(&report)?;
             send_udp(&self.control_socket, self.control_peer, &protected)?;
             let heartbeat = self
@@ -599,7 +608,8 @@ impl Client {
             self.abr.record_nack(missing.len());
             if let Some(selected) = self.selected {
                 let mut packet =
-                    rtp::report(self.offers.video_ssrc, Some((selected, self.highest)));
+                    self.rtcp
+                        .build_report(self.offers.video_ssrc, Some(selected), now);
                 packet.extend_from_slice(&rtp::nack(self.offers.video_ssrc, selected, &missing));
                 let protected = self.feedback.protect(&packet)?;
                 send_udp(&self.control_socket, self.control_peer, &protected)?;
@@ -608,8 +618,10 @@ impl Client {
         }
 
         units.extend(self.assembler.ready(Instant::now())?);
+        self.abr.record_backlog(units.len());
         if self.assembler.take_loss().is_some() {
-            self.abr.record_loss();
+            self.abr.record_incomplete_frame();
+            self.abr.record_loss(1);
             self.recovery()?;
         }
 
@@ -661,7 +673,7 @@ impl Client {
         }
 
         if self.decoded != 0 {
-            if let Some(next_bps) = self.abr.tick(now) {
+            if let AbrAction::RenegotiateCap(next_bps) = self.abr.tick(now) {
                 self.renegotiate_bitrate(next_bps)?;
             }
             match self.watchdog.action(now) {

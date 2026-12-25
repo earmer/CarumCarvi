@@ -24,6 +24,7 @@ struct Group {
     bytes: usize,
 }
 
+#[allow(dead_code)]
 struct GroupSnapshot {
     timestamp: u32,
     first: u64,
@@ -58,6 +59,7 @@ impl Group {
     }
 }
 
+#[allow(dead_code)]
 pub(super) struct Loss {
     pub reason: String,
     previous: Option<u64>,
@@ -93,10 +95,12 @@ impl Assembler {
         *self = Self::new();
     }
 
+    #[allow(dead_code)]
     pub fn pending(&self) -> usize {
         self.groups.len()
     }
 
+    #[allow(dead_code)]
     pub fn donl(&self) -> Option<bool> {
         self.donl
     }
@@ -427,6 +431,105 @@ pub(super) fn fir(ssrc: u32) -> Vec<u8> {
     let mut out = vec![0x80, 192, 0, 1];
     out.extend_from_slice(&ssrc.to_be_bytes());
     out
+}
+
+/// Truthful RFC 3550 Receiver Report tracker for the active media SSRC.
+/// Allows macOS Screen Sharing's native encoder rate controller to adapt smoothly
+/// using real packet loss, cumulative loss, interarrival jitter, and LSR/DLSR.
+#[derive(Default)]
+pub(super) struct RtcpTracker {
+    initialized: bool,
+    base_seq: u64,
+    highest_seq: u64,
+    received: u64,
+    prior_expected: u64,
+    prior_received: u64,
+    jitter: f64,
+    last_transit: Option<i64>,
+    last_sr_ntp_mid: u32,
+    last_sr_at: Option<Instant>,
+    pub interval_lost: u64,
+    pub interval_expected: u64,
+}
+
+impl RtcpTracker {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn record_rtp(&mut self, seq: u64, rtp_timestamp: u32, now: Instant, origin: Instant) {
+        if !self.initialized {
+            self.initialized = true;
+            self.base_seq = seq;
+            self.highest_seq = seq;
+        } else if seq > self.highest_seq {
+            self.highest_seq = seq;
+        }
+        self.received = self.received.saturating_add(1);
+
+        // RFC 3550 §6.4.1 interarrival jitter (90 kHz clock for video).
+        let arrival = (now.saturating_duration_since(origin).as_secs_f64() * 90_000.0) as i64;
+        let transit = arrival.wrapping_sub(i64::from(rtp_timestamp));
+        if let Some(prev) = self.last_transit {
+            let d = transit.wrapping_sub(prev).abs() as f64;
+            self.jitter += (d - self.jitter) / 16.0;
+        }
+        self.last_transit = Some(transit);
+    }
+
+    pub fn record_sender_report(&mut self, raw_rtcp: &[u8], now: Instant) {
+        // RTCP SR: PT=200, min length 28 bytes (NTP timestamp at bytes 8..16).
+        if raw_rtcp.len() >= 16 && raw_rtcp[1] == 200 {
+            self.last_sr_ntp_mid = u32::from_be_bytes([
+                raw_rtcp[10],
+                raw_rtcp[11],
+                raw_rtcp[12],
+                raw_rtcp[13],
+            ]);
+            self.last_sr_at = Some(now);
+        }
+    }
+
+    pub fn jitter_ms(&self) -> f64 {
+        self.jitter / 90.0
+    }
+
+    pub fn build_report(&mut self, own: u32, ssrc: Option<u32>, now: Instant) -> Vec<u8> {
+        let Some(target_ssrc) = ssrc.filter(|_| self.initialized) else {
+            return report(own, None);
+        };
+        let expected = self.highest_seq.saturating_sub(self.base_seq).saturating_add(1);
+        let expected_interval = expected.saturating_sub(self.prior_expected);
+        let received_interval = self.received.saturating_sub(self.prior_received);
+        self.prior_expected = expected;
+        self.prior_received = self.received;
+
+        let lost_interval = expected_interval.saturating_sub(received_interval);
+        self.interval_expected = expected_interval;
+        self.interval_lost = lost_interval;
+
+        let fraction_lost = if expected_interval == 0 || lost_interval == 0 {
+            0u8
+        } else {
+            ((lost_interval.saturating_mul(256)) / expected_interval).min(255) as u8
+        };
+        let cumulative_lost = expected.saturating_sub(self.received).min(0x007f_ffff) as u32;
+        let dlsr = self.last_sr_at.map_or(0u32, |at| {
+            let elapsed = now.saturating_duration_since(at).as_secs_f64();
+            (elapsed * 65_536.0).min(f64::from(u32::MAX)) as u32
+        });
+
+        let mut out = vec![0x81, 201, 0, 7];
+        out.extend_from_slice(&own.to_be_bytes());
+        out.extend_from_slice(&target_ssrc.to_be_bytes());
+        let lost_word = (u32::from(fraction_lost) << 24) | cumulative_lost;
+        out.extend_from_slice(&lost_word.to_be_bytes());
+        out.extend_from_slice(&(self.highest_seq as u32).to_be_bytes());
+        out.extend_from_slice(&(self.jitter.max(0.0) as u32).to_be_bytes());
+        out.extend_from_slice(&self.last_sr_ntp_mid.to_be_bytes());
+        out.extend_from_slice(&dlsr.to_be_bytes());
+        out
+    }
 }
 
 pub(super) fn report(own: u32, target: Option<(u32, u64)>) -> Vec<u8> {

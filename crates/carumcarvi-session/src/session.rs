@@ -19,10 +19,10 @@ use crate::{
     framebuffer::Framebuffer,
     geometry::Extent,
     input::{self, InputCommand, MacShortcut},
-    rfb::{self, CursorImage, Decoder, ServerInfo, ServerMessage},
+    rfb::{self, CancelableReader, CursorImage, Decoder, ServerInfo, ServerMessage},
 };
 
-/// Connection mode selectable from the Session menu.
+/// Connection mode selectable from the Session menu / Connection Manager.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SessionMode {
     #[default]
@@ -39,46 +39,77 @@ impl SessionMode {
     }
 }
 
-/// Live stream telemetry shown in the MiniVNC-style status bar.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SessionStats {
-    pub encoding: &'static str,
-    pub tier: &'static str,
-    pub bitrate_kbps: u32,
-    pub fps: u32,
-}
+/// Bitrate selection for Apple High Performance HEVC mode.
+/// Single authoritative type across configuration, session state, telemetry, and UI.
+#[cfg(feature = "hps")]
+pub use crate::hps::abr::{BitratePreset, BitrateSnapshot, format_bps};
 
-/// Bitrate preference for High Performance HEVC mode.
+#[cfg(not(feature = "hps"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BitratePreset {
     #[default]
     Adaptive,
-    Low4M,
-    Medium12M,
-    High25M,
+    Fixed(u32),
 }
 
+#[cfg(not(feature = "hps"))]
 impl BitratePreset {
-    pub const ALL: [Self; 4] = [Self::Adaptive, Self::Low4M, Self::Medium12M, Self::High25M];
+    pub const ALL: [Self; 6] = [
+        Self::Adaptive,
+        Self::Fixed(1_000_000),
+        Self::Fixed(2_000_000),
+        Self::Fixed(4_000_000),
+        Self::Fixed(8_000_000),
+        Self::Fixed(12_000_000),
+    ];
 
-    pub fn label(self) -> &'static str {
+    pub fn bps(self) -> u32 {
         match self {
-            Self::Adaptive => "Adaptive",
-            Self::Low4M => "4 Mbps",
-            Self::Medium12M => "12 Mbps",
-            Self::High25M => "25 Mbps",
+            Self::Adaptive => 0,
+            Self::Fixed(bps) => bps,
         }
     }
 
-    #[cfg(feature = "hps")]
-    pub fn to_abr(self) -> crate::hps::abr::AbrMode {
+    pub fn label(self) -> String {
         match self {
-            Self::Adaptive => crate::hps::abr::AbrMode::Adaptive,
-            Self::Low4M => crate::hps::abr::AbrMode::Fixed(4_000_000),
-            Self::Medium12M => crate::hps::abr::AbrMode::Fixed(12_000_000),
-            Self::High25M => crate::hps::abr::AbrMode::Fixed(25_000_000),
+            Self::Adaptive => "Adaptive".to_owned(),
+            Self::Fixed(bps) => format_bps(bps),
         }
     }
+}
+
+#[cfg(not(feature = "hps"))]
+pub fn format_bps(bps: u32) -> String {
+    if bps == 0 {
+        return "Auto".to_owned();
+    }
+    if bps >= 1_000_000 {
+        let mbps = f64::from(bps) / 1_000_000.0;
+        if (mbps.round() - mbps).abs() < 0.05 {
+            format!("{:.0} Mbps", mbps)
+        } else {
+            format!("{:.1} Mbps", mbps)
+        }
+    } else {
+        format!("{} kbps", bps / 1000)
+    }
+}
+
+/// Live stream telemetry with strictly distinct bitrate fields.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionStats {
+    pub encoding: &'static str,
+    /// User-requested ceiling (`0` = Adaptive).
+    pub requested_bps: u32,
+    /// Cap signaled in the active `0x1c` offer (`0` = Auto).
+    pub negotiated_cap_bps: u32,
+    /// Actual measured incoming RTP/RFB throughput.
+    pub measured_rx_bps: u32,
+    /// Congestion-aware estimated available bandwidth (HPS).
+    pub estimated_avail_bps: u32,
+    pub fps: u32,
+    pub loss_permille: u16,
+    pub jitter_ms: u16,
 }
 
 /// Requests sent from the UI to the background session worker.
@@ -96,6 +127,7 @@ pub enum ClientCommand {
     },
     SendCommandTab,
     SendShortcut(MacShortcut),
+    SetViewOnly(bool),
     SetBitrate(BitratePreset),
     SetClipboardSharing(bool),
     LocalClipboardText(String),
@@ -121,6 +153,57 @@ pub enum SessionEvent {
     Disconnected,
 }
 
+/// Tracks held remote keys and mouse buttons inside the session worker so entering
+/// View Only mode or disconnecting ALWAYS releases them reliably.
+#[derive(Default)]
+struct HeldInput {
+    keys: Vec<u32>,
+    buttons: u8,
+    last_xy: (u16, u16),
+}
+
+impl HeldInput {
+    fn observe(&mut self, cmd: InputCommand) {
+        match cmd {
+            InputCommand::Key { keysym, down: true } => {
+                if !self.keys.contains(&keysym) {
+                    self.keys.push(keysym);
+                }
+            }
+            InputCommand::Key {
+                keysym,
+                down: false,
+            } => {
+                self.keys.retain(|&k| k != keysym);
+            }
+            InputCommand::Pointer { x, y, buttons } => {
+                self.last_xy = (x, y);
+                self.buttons = buttons;
+            }
+            InputCommand::Refresh { .. } => {}
+        }
+    }
+
+    fn drain_releases(&mut self) -> Vec<InputCommand> {
+        let mut out = Vec::new();
+        if self.buttons != 0 {
+            self.buttons = 0;
+            out.push(InputCommand::Pointer {
+                x: self.last_xy.0,
+                y: self.last_xy.1,
+                buttons: 0,
+            });
+        }
+        for keysym in self.keys.drain(..) {
+            out.push(InputCommand::Key {
+                keysym,
+                down: false,
+            });
+        }
+        out
+    }
+}
+
 /// Handle owned by the UI thread for one connection attempt or active session.
 pub struct SessionHandle {
     commands: Sender<ClientCommand>,
@@ -131,13 +214,22 @@ pub struct SessionHandle {
 
 impl SessionHandle {
     pub fn start(endpoint: Endpoint, mode: SessionMode) -> Self {
-        Self::start_with_bitrate(endpoint, mode, BitratePreset::Adaptive)
+        Self::start_with_options(endpoint, mode, BitratePreset::Adaptive, false)
     }
 
     pub fn start_with_bitrate(
         endpoint: Endpoint,
         mode: SessionMode,
         bitrate: BitratePreset,
+    ) -> Self {
+        Self::start_with_options(endpoint, mode, bitrate, false)
+    }
+
+    pub fn start_with_options(
+        endpoint: Endpoint,
+        mode: SessionMode,
+        bitrate: BitratePreset,
+        initial_view_only: bool,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
@@ -146,7 +238,17 @@ impl SessionHandle {
 
         let worker = thread::Builder::new()
             .name("carumcarvi-session".into())
-            .spawn(move || run_session(endpoint, mode, bitrate, cmd_rx, evt_tx, cancel_worker))
+            .spawn(move || {
+                run_session(
+                    endpoint,
+                    mode,
+                    bitrate,
+                    initial_view_only,
+                    cmd_rx,
+                    evt_tx,
+                    cancel_worker,
+                )
+            })
             .ok();
 
         Self {
@@ -185,7 +287,9 @@ fn wait_for_auth(
             return None;
         }
         match cmd_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(ClientCommand::ChooseAuth { mode, credentials }) => return Some((mode, credentials)),
+            Ok(ClientCommand::ChooseAuth { mode, credentials }) => {
+                return Some((mode, credentials));
+            }
             Ok(ClientCommand::Disconnect) => return None,
             Ok(_) => continue,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -198,6 +302,7 @@ fn run_session(
     endpoint: Endpoint,
     mode: SessionMode,
     bitrate: BitratePreset,
+    initial_view_only: bool,
     cmd_rx: Receiver<ClientCommand>,
     evt_tx: Sender<SessionEvent>,
     cancelled: Arc<AtomicBool>,
@@ -205,21 +310,26 @@ fn run_session(
     let _ = evt_tx.send(SessionEvent::Connecting);
 
     match mode {
-        SessionMode::HighPerformance => run_hps_session(endpoint, bitrate, cmd_rx, evt_tx, cancelled),
-        SessionMode::Standard => run_standard_session(endpoint, cmd_rx, evt_tx, cancelled),
+        SessionMode::HighPerformance => {
+            run_hps_session(endpoint, bitrate, initial_view_only, cmd_rx, evt_tx, cancelled)
+        }
+        SessionMode::Standard => {
+            run_standard_session(endpoint, initial_view_only, cmd_rx, evt_tx, cancelled)
+        }
     }
 }
 
 fn run_hps_session(
     endpoint: Endpoint,
     bitrate: BitratePreset,
+    initial_view_only: bool,
     cmd_rx: Receiver<ClientCommand>,
     evt_tx: Sender<SessionEvent>,
     cancelled: Arc<AtomicBool>,
 ) {
     #[cfg(not(feature = "hps"))]
     {
-        let _ = (endpoint, cmd_rx, cancelled);
+        let _ = (endpoint, bitrate, initial_view_only, cmd_rx, cancelled);
         let _ = evt_tx.send(SessionEvent::Failed {
             mode: SessionMode::HighPerformance,
             error: Error::new(ErrorKind::HpsUnavailable),
@@ -267,7 +377,7 @@ fn run_hps_session(
             return;
         };
 
-        let mut client = match crate::hps::Client::open(stream, &credentials, bitrate.to_abr()) {
+        let mut client = match crate::hps::Client::open(stream, &credentials, bitrate) {
             Ok(c) => c,
             Err(error) => {
                 if !cancelled.load(Ordering::Relaxed) {
@@ -284,13 +394,18 @@ fn run_hps_session(
         drop(credentials);
 
         config::save_last_endpoint(&endpoint.to_string());
-        if evt_tx.send(SessionEvent::Connected(client.info.clone())).is_err() {
+        if evt_tx
+            .send(SessionEvent::Connected(client.info.clone()))
+            .is_err()
+        {
             client.shutdown();
             return;
         }
 
         let mut clipboard = ClipboardSync::default();
         clipboard.set_utf8(true);
+        let mut view_only = initial_view_only;
+        let mut held = HeldInput::default();
         let mut last_stats = Instant::now();
 
         loop {
@@ -302,22 +417,44 @@ fn run_hps_session(
             let mut did_work = false;
             let drain_cmds = |client: &mut crate::hps::Client,
                               clipboard: &mut ClipboardSync,
+                              view_only: &mut bool,
+                              held: &mut HeldInput,
                               did_work: &mut bool|
              -> bool {
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     *did_work = true;
                     match cmd {
+                        ClientCommand::SetViewOnly(enabled) => {
+                            if enabled && !*view_only {
+                                for rel in held.drain_releases() {
+                                    if client.input(rel).is_err() {
+                                        return false;
+                                    }
+                                }
+                            }
+                            *view_only = enabled;
+                        }
                         ClientCommand::Input(input_cmd) => {
+                            if *view_only && !matches!(input_cmd, InputCommand::Refresh { .. }) {
+                                continue;
+                            }
+                            held.observe(input_cmd);
                             if client.input(input_cmd).is_err() {
                                 return false;
                             }
                         }
                         ClientCommand::Scroll { x, y, dx, dy } => {
+                            if *view_only {
+                                continue;
+                            }
                             if client.scroll(x, y, dx, dy).is_err() {
                                 return false;
                             }
                         }
                         ClientCommand::SendCommandTab => {
+                            if *view_only {
+                                continue;
+                            }
                             for ev in input::command_tab_sequence() {
                                 if client.input(ev).is_err() {
                                     return false;
@@ -325,6 +462,9 @@ fn run_hps_session(
                             }
                         }
                         ClientCommand::SendShortcut(sc) => {
+                            if *view_only {
+                                continue;
+                            }
                             for ev in sc.commands() {
                                 if client.input(ev).is_err() {
                                     return false;
@@ -332,13 +472,17 @@ fn run_hps_session(
                             }
                         }
                         ClientCommand::SetBitrate(preset) => {
-                            let _ = client.set_abr_mode(preset.to_abr());
+                            let _ = client.set_bitrate_preset(preset);
                         }
                         ClientCommand::SetClipboardSharing(enabled) => {
                             clipboard.set_enabled(enabled);
                             let _ = client.share_clipboard(enabled);
                         }
                         ClientCommand::LocalClipboardText(text) => {
+                            // Central View Only blocks remote clipboard writes.
+                            if *view_only {
+                                continue;
+                            }
                             if let Some(clean) = clipboard.prepare_send(&text) {
                                 let _ = client.send_clipboard(&clean);
                             }
@@ -350,12 +494,18 @@ fn run_hps_session(
                 true
             };
 
-            if !drain_cmds(&mut client, &mut clipboard, &mut did_work) {
+            if !drain_cmds(
+                &mut client,
+                &mut clipboard,
+                &mut view_only,
+                &mut held,
+                &mut did_work,
+            ) {
                 break;
             }
 
             match client.poll_with_input(|c| {
-                let ok = drain_cmds(c, &mut clipboard, &mut did_work);
+                let ok = drain_cmds(c, &mut clipboard, &mut view_only, &mut held, &mut did_work);
                 if !ok {
                     disconnect = true;
                 }
@@ -412,13 +562,18 @@ fn run_hps_session(
                 }
             }
 
-            if last_stats.elapsed() >= Duration::from_secs(1) {
+            if last_stats.elapsed() >= Duration::from_millis(500) {
                 last_stats = Instant::now();
+                let snap = client.bitrate_snapshot();
                 let _ = evt_tx.send(SessionEvent::Stats(SessionStats {
                     encoding: "HEVC",
-                    tier: client.tier_label(),
-                    bitrate_kbps: client.bitrate_kbps(),
-                    fps: client.fps(),
+                    requested_bps: snap.requested_bps,
+                    negotiated_cap_bps: snap.negotiated_cap_bps,
+                    measured_rx_bps: snap.measured_rx_bps,
+                    estimated_avail_bps: snap.estimated_avail_bps,
+                    fps: snap.measured_fps,
+                    loss_permille: snap.loss_permille,
+                    jitter_ms: snap.jitter_ms,
                 }));
             }
 
@@ -427,6 +582,10 @@ fn run_hps_session(
             }
         }
 
+        // Best-effort release of any held inputs on disconnect.
+        for rel in held.drain_releases() {
+            let _ = client.input(rel);
+        }
         client.shutdown();
         let _ = evt_tx.send(SessionEvent::Disconnected);
     }
@@ -434,11 +593,12 @@ fn run_hps_session(
 
 fn run_standard_session(
     endpoint: Endpoint,
+    initial_view_only: bool,
     cmd_rx: Receiver<ClientCommand>,
     evt_tx: Sender<SessionEvent>,
     cancelled: Arc<AtomicBool>,
 ) {
-    let mut stream = match rfb::connect_tcp(&endpoint, &cancelled) {
+    let stream = match rfb::connect_tcp(&endpoint, &cancelled) {
         Ok(s) => s,
         Err(error) => {
             if cancelled.load(Ordering::Relaxed) || *error.kind() == ErrorKind::Cancelled {
@@ -459,6 +619,7 @@ fn run_standard_session(
         return;
     }
 
+    let mut stream = stream;
     let negotiated = match rfb::negotiate(&mut stream) {
         Ok(n) => n,
         Err(error) => {
@@ -517,8 +678,11 @@ fn run_standard_session(
         }
     };
 
-    // Blocking read timeout: prevents partial-message misalignment from short polls.
-    let _ = read_stream.set_read_timeout(Some(Duration::from_secs(30)));
+    // Short read timeout paired with `CancelableReader`:
+    // - Between messages: cleanly checks cancellation & connection liveness every 200 ms.
+    // - Mid-message: `CancelableReader` retries transparently until the full message completes
+    //   or stalls past 15 s (impossible to ever misalign the parser!).
+    let _ = read_stream.set_read_timeout(Some(Duration::from_millis(200)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let initial_size = info.size;
@@ -531,7 +695,7 @@ fn run_standard_session(
     let reader_clipboard = clipboard_state.clone();
     let reader_cancel = cancelled.clone();
     let reader_evt = evt_tx.clone();
-    let reader_writer = match stream.try_clone() {
+    let shutdown_handle = match stream.try_clone() {
         Ok(s) => s,
         Err(e) => {
             let _ = stream.shutdown(Shutdown::Both);
@@ -544,16 +708,16 @@ fn run_standard_session(
     };
     let shared_writer = Arc::new(std::sync::Mutex::new(stream));
     let reader_tx = shared_writer.clone();
-    let shutdown_handle = reader_writer;
 
-    // Dedicated blocking reader thread: never drops or misaligns partial RFB messages.
     let reader_thread = thread::Builder::new()
         .name("carumcarvi-rfb-read".into())
         .spawn(move || {
-            let mut reader = BufReader::with_capacity(64 * 1024, read_stream);
+            let mut buffered = BufReader::with_capacity(64 * 1024, read_stream);
             let mut decoder = Decoder::new(initial_size);
             let mut frame_size = initial_size;
             let mut last_emit = Instant::now() - Duration::from_millis(32);
+            let mut last_rx = Instant::now();
+            let mut last_keepalive = Instant::now();
 
             loop {
                 if reader_cancel.load(Ordering::Relaxed) {
@@ -564,12 +728,18 @@ fn run_standard_session(
                     .map(|c| c.is_enabled())
                     .unwrap_or(false);
 
-                match decoder.read_message(&mut reader, clip_enabled) {
+                let mut reader = CancelableReader::new(
+                    &mut buffered,
+                    &reader_cancel,
+                    Duration::from_secs(15),
+                );
+                match decoder.read_message_cancelable(&mut reader, clip_enabled) {
                     Ok(ServerMessage::Update {
                         changed,
                         resized,
                         cursor,
                     }) => {
+                        last_rx = Instant::now();
                         if let Some(c) = cursor {
                             let _ = reader_evt.send(SessionEvent::Cursor(c));
                         }
@@ -594,43 +764,63 @@ fn run_standard_session(
                             break;
                         }
                     }
-                    Ok(ServerMessage::Clipboard(packet)) => match packet {
-                        ClipboardPacket::Caps { utf8 } => {
-                            if let Ok(mut c) = reader_clipboard.lock() {
-                                c.set_utf8(utf8);
-                            }
-                        }
-                        ClipboardPacket::RequestText => {
-                            if clip_enabled {
-                                if let Ok(mut w) = reader_tx.lock() {
-                                    let _ = clipboard::write_request_text(&mut *w);
+                    Ok(ServerMessage::Clipboard(packet)) => {
+                        last_rx = Instant::now();
+                        match packet {
+                            ClipboardPacket::Caps { utf8 } => {
+                                if let Ok(mut c) = reader_clipboard.lock() {
+                                    c.set_utf8(utf8);
                                 }
                             }
-                        }
-                        ClipboardPacket::Text(text) => {
-                            let accepted = reader_clipboard
-                                .lock()
-                                .ok()
-                                .and_then(|mut c| c.accept_remote(&text));
-                            if let Some(clean) = accepted {
-                                if reader_evt
-                                    .send(SessionEvent::RemoteClipboardText(clean))
-                                    .is_err()
-                                {
-                                    break;
+                            ClipboardPacket::RequestText => {
+                                if clip_enabled {
+                                    if let Ok(mut w) = reader_tx.lock() {
+                                        let _ = clipboard::write_request_text(&mut *w);
+                                    }
                                 }
                             }
+                            ClipboardPacket::Text(text) => {
+                                let accepted = reader_clipboard
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut c| c.accept_remote(&text));
+                                if let Some(clean) = accepted {
+                                    if reader_evt
+                                        .send(SessionEvent::RemoteClipboardText(clean))
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            ClipboardPacket::Ignored => {}
                         }
-                        ClipboardPacket::Ignored => {}
-                    },
-                    Ok(ServerMessage::Other) => {}
+                    }
+                    Ok(ServerMessage::Other) => {
+                        last_rx = Instant::now();
+                    }
+                    Err(err) if *err.kind() == ErrorKind::Cancelled => break,
                     Err(err) if *err.kind() == ErrorKind::TimedOut => {
-                        let req_res = reader_tx
-                            .lock()
-                            .map_err(|_| Error::new(ErrorKind::ConnectionLost))
-                            .and_then(|mut w| request_update(&mut *w, frame_size, true));
-                        if req_res.is_err() {
+                        // Only reached when IDLE between messages (never mid-message!).
+                        if last_rx.elapsed() >= Duration::from_secs(45) {
+                            let _ = reader_evt.send(SessionEvent::Failed {
+                                mode: SessionMode::Standard,
+                                error: Error::with_detail(
+                                    ErrorKind::ConnectionLost,
+                                    "Remote peer stopped responding",
+                                ),
+                            });
                             break;
+                        }
+                        if last_keepalive.elapsed() >= Duration::from_secs(1) {
+                            last_keepalive = Instant::now();
+                            let req_res = reader_tx
+                                .lock()
+                                .map_err(|_| Error::new(ErrorKind::ConnectionLost))
+                                .and_then(|mut w| request_update(&mut *w, frame_size, true));
+                            if req_res.is_err() {
+                                break;
+                            }
                         }
                     }
                     Err(error) => {
@@ -653,10 +843,38 @@ fn run_standard_session(
         })
         .ok();
 
-    // Writer / command loop: serialized through shared_writer so frames never interleave.
+    let mut view_only = initial_view_only;
+    let mut held = HeldInput::default();
+
+    // Writer / command loop: serialized through shared_writer so frames never interleave,
+    // and enforces View Only centrally across every remote input path.
     while !cancelled.load(Ordering::Relaxed) {
         match cmd_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(ClientCommand::SetViewOnly(enabled)) => {
+                if enabled && !view_only {
+                    let releases = held.drain_releases();
+                    if !releases.is_empty() {
+                        let res = shared_writer
+                            .lock()
+                            .map_err(|_| Error::new(ErrorKind::ConnectionLost))
+                            .and_then(|mut w| {
+                                for rel in releases {
+                                    rel.write(&mut *w)?;
+                                }
+                                Ok(())
+                            });
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
+                view_only = enabled;
+            }
             Ok(ClientCommand::Input(input_cmd)) => {
+                if view_only && !matches!(input_cmd, InputCommand::Refresh { .. }) {
+                    continue;
+                }
+                held.observe(input_cmd);
                 let res = shared_writer
                     .lock()
                     .map_err(|_| Error::new(ErrorKind::ConnectionLost))
@@ -666,6 +884,9 @@ fn run_standard_session(
                 }
             }
             Ok(ClientCommand::Scroll { x, y, dx, dy }) => {
+                if view_only {
+                    continue;
+                }
                 let btn = if dy > 0.0 {
                     8u8
                 } else if dy < 0.0 {
@@ -697,6 +918,9 @@ fn run_standard_session(
                 }
             }
             Ok(ClientCommand::SendCommandTab) => {
+                if view_only {
+                    continue;
+                }
                 let res = shared_writer
                     .lock()
                     .map_err(|_| Error::new(ErrorKind::ConnectionLost))
@@ -711,6 +935,9 @@ fn run_standard_session(
                 }
             }
             Ok(ClientCommand::SendShortcut(sc)) => {
+                if view_only {
+                    continue;
+                }
                 let res = shared_writer
                     .lock()
                     .map_err(|_| Error::new(ErrorKind::ConnectionLost))
@@ -736,6 +963,10 @@ fn run_standard_session(
                 }
             }
             Ok(ClientCommand::LocalClipboardText(text)) => {
+                // Central View Only blocks remote clipboard writes.
+                if view_only {
+                    continue;
+                }
                 let send_payload = clipboard_state
                     .lock()
                     .ok()
@@ -750,6 +981,16 @@ fn run_standard_session(
             Ok(ClientCommand::ChooseAuth { .. }) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    // Best-effort release of held inputs on disconnect.
+    let releases = held.drain_releases();
+    if !releases.is_empty() {
+        if let Ok(mut w) = shared_writer.lock() {
+            for rel in releases {
+                let _ = rel.write(&mut *w);
+            }
         }
     }
 

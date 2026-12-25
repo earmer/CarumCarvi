@@ -195,7 +195,7 @@ pub(super) fn refresh(_size: Extent) -> Vec<u8> {
 pub(super) enum Notice {
     Canvas(Extent),
     Layout { scaled: Extent, backing: Extent },
-    Unsupported(i32),
+    Unsupported(#[allow(dead_code)] i32),
 }
 
 pub(super) struct Channel {

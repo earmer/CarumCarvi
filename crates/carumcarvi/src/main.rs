@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use carumcarvi_session::{
     AuthMode, BitratePreset, ClientCommand, ConnectionProfile, Credentials, CursorImage,
     DEFAULT_PORT, Endpoint, ErrorKind, Extent, InputCommand, MacShortcut, ServerInfo, SessionEvent,
-    SessionHandle, SessionMode, SessionStats, ViewMode, Viewport, key_name_to_keysym,
+    SessionHandle, SessionMode, SessionStats, ViewMode, Viewport, format_bps, key_name_to_keysym,
     load_last_endpoint, load_profiles, save_profiles,
 };
 use gpui::{
@@ -333,10 +333,11 @@ impl CarumCarviApp {
         };
 
         self.active_host = endpoint.to_string();
-        self.session = Some(SessionHandle::start_with_bitrate(
+        self.session = Some(SessionHandle::start_with_options(
             endpoint,
             self.mode,
             self.bitrate,
+            self.view_only_pref,
         ));
         self.screen = AppScreen::Launch {
             connecting: true,
@@ -490,9 +491,13 @@ impl CarumCarviApp {
                                     } else {
                                         "VNC"
                                     },
-                                    tier: app.bitrate.label(),
-                                    bitrate_kbps: 0,
+                                    requested_bps: app.bitrate.bps(),
+                                    negotiated_cap_bps: app.bitrate.bps(),
+                                    measured_rx_bps: 0,
+                                    estimated_avail_bps: app.bitrate.bps(),
                                     fps: 0,
+                                    loss_permille: 0,
+                                    jitter_ms: 0,
                                 };
                                 app.screen = AppScreen::Connected {
                                     info,
@@ -1201,19 +1206,21 @@ impl CarumCarviApp {
             _ => unreachable!(),
         };
 
-        let bitrate_text = if stats.bitrate_kbps >= 1000 {
-            format!("{:.1} Mbps", stats.bitrate_kbps as f64 / 1000.0)
-        } else if stats.bitrate_kbps > 0 {
-            format!("{} kbps", stats.bitrate_kbps)
+        let is_hps = self.mode == SessionMode::HighPerformance;
+        let bitrate_text = if is_hps {
+            format!(
+                "Cap {} · Rx {} · Est {}",
+                format_bps(stats.negotiated_cap_bps),
+                format_bps(stats.measured_rx_bps),
+                format_bps(stats.estimated_avail_bps),
+            )
         } else {
-            self.bitrate.label().to_owned()
+            stats.encoding.to_owned()
         };
 
         let res_text = frame_size
             .map(|s| format!("{}×{}", s.width, s.height))
             .unwrap_or_else(|| "—".into());
-
-        let is_hps = self.mode == SessionMode::HighPerformance;
 
         let toolbar_content = div()
             .flex()
@@ -1303,6 +1310,10 @@ impl CarumCarviApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let AppScreen::Connected { view_only, .. } = &mut this.screen {
                             *view_only = !*view_only;
+                            let enabled = *view_only;
+                            if let Some(session) = &this.session {
+                                session.send(ClientCommand::SetViewOnly(enabled));
+                            }
                         }
                         cx.notify();
                     })),
@@ -1312,7 +1323,11 @@ impl CarumCarviApp {
                     Button::new("tb-bitrate")
                         .outline()
                         .compact()
-                        .label(format!("{} ({})", self.bitrate.label(), stats.tier))
+                        .label(format!(
+                            "{} (Cap: {})",
+                            self.bitrate.label(),
+                            format_bps(stats.negotiated_cap_bps)
+                        ))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.cycle_bitrate(cx);
                         })),
@@ -1672,9 +1687,9 @@ impl CarumCarviApp {
                                                     .outline()
                                                     .compact()
                                                     .label(format!(
-                                                        "{} ({})",
+                                                        "{} (Cap: {})",
                                                         self.bitrate.label(),
-                                                        stats.tier
+                                                        format_bps(stats.negotiated_cap_bps)
                                                     ))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.cycle_bitrate(cx);
@@ -1829,6 +1844,10 @@ impl Render for CarumCarviApp {
             .on_action(cx.listener(|this, _: &ToggleViewOnly, _, cx| {
                 if let AppScreen::Connected { view_only, .. } = &mut this.screen {
                     *view_only = !*view_only;
+                    let enabled = *view_only;
+                    if let Some(session) = &this.session {
+                        session.send(ClientCommand::SetViewOnly(enabled));
+                    }
                 }
                 cx.notify();
             }))

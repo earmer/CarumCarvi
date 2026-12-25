@@ -256,6 +256,7 @@ impl Srtp {
         }
     }
 
+    #[allow(dead_code)]
     pub fn audio(blob: &[u8; 46]) -> Self {
         Self {
             keys: Keys::new(blob, 0),

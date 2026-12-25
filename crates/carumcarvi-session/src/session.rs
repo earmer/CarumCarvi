@@ -18,7 +18,7 @@ use crate::{
     error::{Error, ErrorKind, Result},
     framebuffer::Framebuffer,
     geometry::Extent,
-    input::{self, InputCommand},
+    input::{self, InputCommand, MacShortcut},
     rfb::{self, CursorImage, Decoder, ServerInfo, ServerMessage},
 };
 
@@ -39,6 +39,48 @@ impl SessionMode {
     }
 }
 
+/// Live stream telemetry shown in the MiniVNC-style status bar.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionStats {
+    pub encoding: &'static str,
+    pub tier: &'static str,
+    pub bitrate_kbps: u32,
+    pub fps: u32,
+}
+
+/// Bitrate preference for High Performance HEVC mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BitratePreset {
+    #[default]
+    Adaptive,
+    Low4M,
+    Medium12M,
+    High25M,
+}
+
+impl BitratePreset {
+    pub const ALL: [Self; 4] = [Self::Adaptive, Self::Low4M, Self::Medium12M, Self::High25M];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Adaptive => "Adaptive",
+            Self::Low4M => "4 Mbps",
+            Self::Medium12M => "12 Mbps",
+            Self::High25M => "25 Mbps",
+        }
+    }
+
+    #[cfg(feature = "hps")]
+    pub fn to_abr(self) -> crate::hps::abr::AbrMode {
+        match self {
+            Self::Adaptive => crate::hps::abr::AbrMode::Adaptive,
+            Self::Low4M => crate::hps::abr::AbrMode::Fixed(4_000_000),
+            Self::Medium12M => crate::hps::abr::AbrMode::Fixed(12_000_000),
+            Self::High25M => crate::hps::abr::AbrMode::Fixed(25_000_000),
+        }
+    }
+}
+
 /// Requests sent from the UI to the background session worker.
 pub enum ClientCommand {
     ChooseAuth {
@@ -53,6 +95,8 @@ pub enum ClientCommand {
         dy: f32,
     },
     SendCommandTab,
+    SendShortcut(MacShortcut),
+    SetBitrate(BitratePreset),
     SetClipboardSharing(bool),
     LocalClipboardText(String),
     Disconnect,
@@ -68,6 +112,7 @@ pub enum SessionEvent {
     Connected(ServerInfo),
     Frame(Framebuffer),
     Cursor(Option<CursorImage>),
+    Stats(SessionStats),
     RemoteClipboardText(String),
     Failed {
         mode: SessionMode,
@@ -86,6 +131,14 @@ pub struct SessionHandle {
 
 impl SessionHandle {
     pub fn start(endpoint: Endpoint, mode: SessionMode) -> Self {
+        Self::start_with_bitrate(endpoint, mode, BitratePreset::Adaptive)
+    }
+
+    pub fn start_with_bitrate(
+        endpoint: Endpoint,
+        mode: SessionMode,
+        bitrate: BitratePreset,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -93,7 +146,7 @@ impl SessionHandle {
 
         let worker = thread::Builder::new()
             .name("carumcarvi-session".into())
-            .spawn(move || run_session(endpoint, mode, cmd_rx, evt_tx, cancel_worker))
+            .spawn(move || run_session(endpoint, mode, bitrate, cmd_rx, evt_tx, cancel_worker))
             .ok();
 
         Self {
@@ -144,6 +197,7 @@ fn wait_for_auth(
 fn run_session(
     endpoint: Endpoint,
     mode: SessionMode,
+    bitrate: BitratePreset,
     cmd_rx: Receiver<ClientCommand>,
     evt_tx: Sender<SessionEvent>,
     cancelled: Arc<AtomicBool>,
@@ -151,13 +205,14 @@ fn run_session(
     let _ = evt_tx.send(SessionEvent::Connecting);
 
     match mode {
-        SessionMode::HighPerformance => run_hps_session(endpoint, cmd_rx, evt_tx, cancelled),
+        SessionMode::HighPerformance => run_hps_session(endpoint, bitrate, cmd_rx, evt_tx, cancelled),
         SessionMode::Standard => run_standard_session(endpoint, cmd_rx, evt_tx, cancelled),
     }
 }
 
 fn run_hps_session(
     endpoint: Endpoint,
+    bitrate: BitratePreset,
     cmd_rx: Receiver<ClientCommand>,
     evt_tx: Sender<SessionEvent>,
     cancelled: Arc<AtomicBool>,
@@ -212,7 +267,7 @@ fn run_hps_session(
             return;
         };
 
-        let mut client = match crate::hps::Client::open(stream, &credentials) {
+        let mut client = match crate::hps::Client::open(stream, &credentials, bitrate.to_abr()) {
             Ok(c) => c,
             Err(error) => {
                 if !cancelled.load(Ordering::Relaxed) {
@@ -236,6 +291,7 @@ fn run_hps_session(
 
         let mut clipboard = ClipboardSync::default();
         clipboard.set_utf8(true);
+        let mut last_stats = Instant::now();
 
         loop {
             if cancelled.load(Ordering::Relaxed) {
@@ -267,6 +323,16 @@ fn run_hps_session(
                                     return false;
                                 }
                             }
+                        }
+                        ClientCommand::SendShortcut(sc) => {
+                            for ev in sc.commands() {
+                                if client.input(ev).is_err() {
+                                    return false;
+                                }
+                            }
+                        }
+                        ClientCommand::SetBitrate(preset) => {
+                            let _ = client.set_abr_mode(preset.to_abr());
                         }
                         ClientCommand::SetClipboardSharing(enabled) => {
                             clipboard.set_enabled(enabled);
@@ -344,6 +410,16 @@ fn run_hps_session(
                         break;
                     }
                 }
+            }
+
+            if last_stats.elapsed() >= Duration::from_secs(1) {
+                last_stats = Instant::now();
+                let _ = evt_tx.send(SessionEvent::Stats(SessionStats {
+                    encoding: "HEVC",
+                    tier: client.tier_label(),
+                    bitrate_kbps: client.bitrate_kbps(),
+                    fps: client.fps(),
+                }));
             }
 
             if !did_work {
@@ -634,6 +710,21 @@ fn run_standard_session(
                     break;
                 }
             }
+            Ok(ClientCommand::SendShortcut(sc)) => {
+                let res = shared_writer
+                    .lock()
+                    .map_err(|_| Error::new(ErrorKind::ConnectionLost))
+                    .and_then(|mut w| {
+                        for ev in sc.commands() {
+                            ev.write(&mut *w)?;
+                        }
+                        Ok(())
+                    });
+                if res.is_err() {
+                    break;
+                }
+            }
+            Ok(ClientCommand::SetBitrate(_)) => {}
             Ok(ClientCommand::SetClipboardSharing(enabled)) => {
                 if let Ok(mut c) = clipboard_state.lock() {
                     c.set_enabled(enabled);

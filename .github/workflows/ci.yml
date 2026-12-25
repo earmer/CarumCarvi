@@ -11,7 +11,7 @@ permissions:
   contents: write
 
 env:
-  RELEASE_TAG: v0.1.2
+  RELEASE_TAG: v0.1.3
 
 jobs:
   windows-release:
@@ -30,7 +30,7 @@ jobs:
       - name: Package portable Windows x64 ZIP
         shell: pwsh
         run: |
-          $version = "0.1.2"
+          $version = "0.1.3"
           $stage = "dist/carumcarvi-$version-windows-x64"
           $zip = "dist/carumcarvi-$version-windows-x64.zip"
           Remove-Item -Recurse -Force dist -ErrorAction SilentlyContinue
@@ -50,7 +50,7 @@ jobs:
       - name: Smoke-test packaged executable launch
         shell: pwsh
         run: |
-          $exe = Resolve-Path "dist/carumcarvi-0.1.2-windows-x64/carumcarvi.exe"
+          $exe = Resolve-Path "dist/carumcarvi-0.1.3-windows-x64/carumcarvi.exe"
           $proc = Start-Process -FilePath $exe -PassThru
           Start-Sleep -Seconds 3
           if ($proc.HasExited) {
@@ -64,17 +64,17 @@ jobs:
         with:
           name: carumcarvi-windows-x64
           path: |
-            dist/carumcarvi-0.1.2-windows-x64.zip
-            dist/carumcarvi-0.1.2-windows-x64.zip.sha256
-      - name: Publish Windows ZIP to v0.1.2 release
+            dist/carumcarvi-0.1.3-windows-x64.zip
+            dist/carumcarvi-0.1.3-windows-x64.zip.sha256
+      - name: Publish Windows ZIP to v0.1.3 release
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
           gh release upload "${{ env.RELEASE_TAG }}" `
-            "dist/carumcarvi-0.1.2-windows-x64.zip" `
-            "dist/carumcarvi-0.1.2-windows-x64.zip.sha256" `
+            "dist/carumcarvi-0.1.3-windows-x64.zip" `
+            "dist/carumcarvi-0.1.3-windows-x64.zip.sha256" `
             --clobber
 
   linux-release:
@@ -94,7 +94,7 @@ jobs:
         run: cargo build --release -p carumcarvi
       - name: Package Linux x64 tarball
         run: |
-          version="0.1.2"
+          version="0.1.3"
           stage="dist/carumcarvi-$version-linux-x64"
           arc="dist/carumcarvi-$version-linux-x64.tar.gz"
           rm -rf dist && mkdir -p "$stage/licenses"
@@ -110,16 +110,16 @@ jobs:
         with:
           name: carumcarvi-linux-x64
           path: |
-            dist/carumcarvi-0.1.2-linux-x64.tar.gz
-            dist/carumcarvi-0.1.2-linux-x64.tar.gz.sha256
-      - name: Publish Linux tarball to v0.1.2 release
+            dist/carumcarvi-0.1.3-linux-x64.tar.gz
+            dist/carumcarvi-0.1.3-linux-x64.tar.gz.sha256
+      - name: Publish Linux tarball to v0.1.3 release
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release upload "${{ env.RELEASE_TAG }}" \
-            "dist/carumcarvi-0.1.2-linux-x64.tar.gz" \
-            "dist/carumcarvi-0.1.2-linux-x64.tar.gz.sha256" \
+            "dist/carumcarvi-0.1.3-linux-x64.tar.gz" \
+            "dist/carumcarvi-0.1.3-linux-x64.tar.gz.sha256" \
             --clobber
 
   test-macos:

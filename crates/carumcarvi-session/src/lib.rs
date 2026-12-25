@@ -8,6 +8,7 @@ pub mod geometry;
 #[cfg(feature = "hps")]
 pub mod hps;
 pub mod input;
+pub mod profiles;
 pub mod rfb;
 pub mod session;
 
@@ -17,6 +18,9 @@ pub use endpoint::{DEFAULT_PORT, Endpoint};
 pub use error::{Error, ErrorKind, Result};
 pub use framebuffer::Framebuffer;
 pub use geometry::{Extent, Rect, ViewMode, Viewport};
-pub use input::{InputCommand, command_tab_sequence, key_name_to_keysym};
+pub use input::{InputCommand, MacShortcut, command_tab_sequence, key_name_to_keysym};
+pub use profiles::{ConnectionProfile, load_profiles, save_profiles};
 pub use rfb::{CursorImage, ServerInfo};
-pub use session::{ClientCommand, SessionEvent, SessionHandle, SessionMode};
+pub use session::{
+    BitratePreset, ClientCommand, SessionEvent, SessionHandle, SessionMode, SessionStats,
+};

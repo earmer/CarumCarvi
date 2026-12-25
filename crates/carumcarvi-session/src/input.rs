@@ -133,6 +133,98 @@ pub fn command_tab_sequence() -> [InputCommand; 4] {
     ]
 }
 
+/// Built-in macOS shortcuts matching MiniVNC's shortcut menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacShortcut {
+    CmdSpace,
+    CmdTab,
+    CmdC,
+    CmdV,
+    CmdX,
+    CmdA,
+    CmdZ,
+    CmdShiftZ,
+    CmdQ,
+    CmdW,
+    CmdN,
+    CmdS,
+    CmdT,
+    ForceQuit,
+}
+
+impl MacShortcut {
+    pub const ALL: [Self; 14] = [
+        Self::CmdSpace,
+        Self::CmdTab,
+        Self::CmdC,
+        Self::CmdV,
+        Self::CmdX,
+        Self::CmdA,
+        Self::CmdZ,
+        Self::CmdShiftZ,
+        Self::CmdQ,
+        Self::CmdW,
+        Self::CmdN,
+        Self::CmdS,
+        Self::CmdT,
+        Self::ForceQuit,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CmdSpace => "Cmd+Space (Spotlight)",
+            Self::CmdTab => "Cmd+Tab (Switch App)",
+            Self::CmdC => "Cmd+C (Copy)",
+            Self::CmdV => "Cmd+V (Paste)",
+            Self::CmdX => "Cmd+X (Cut)",
+            Self::CmdA => "Cmd+A (Select All)",
+            Self::CmdZ => "Cmd+Z (Undo)",
+            Self::CmdShiftZ => "Cmd+Shift+Z (Redo)",
+            Self::CmdQ => "Cmd+Q (Quit)",
+            Self::CmdW => "Cmd+W (Close Window)",
+            Self::CmdN => "Cmd+N (New)",
+            Self::CmdS => "Cmd+S (Save)",
+            Self::CmdT => "Cmd+T (New Tab)",
+            Self::ForceQuit => "Cmd+Option+Esc (Force Quit)",
+        }
+    }
+
+    pub fn commands(self) -> Vec<InputCommand> {
+        let down = |keysym| InputCommand::Key { keysym, down: true };
+        let up = |keysym| InputCommand::Key { keysym, down: false };
+        match self {
+            Self::CmdSpace => vec![down(COMMAND_L), down(0x0020), up(0x0020), up(COMMAND_L)],
+            Self::CmdTab => command_tab_sequence().to_vec(),
+            Self::CmdC => vec![down(COMMAND_L), down(b'c' as u32), up(b'c' as u32), up(COMMAND_L)],
+            Self::CmdV => vec![down(COMMAND_L), down(b'v' as u32), up(b'v' as u32), up(COMMAND_L)],
+            Self::CmdX => vec![down(COMMAND_L), down(b'x' as u32), up(b'x' as u32), up(COMMAND_L)],
+            Self::CmdA => vec![down(COMMAND_L), down(b'a' as u32), up(b'a' as u32), up(COMMAND_L)],
+            Self::CmdZ => vec![down(COMMAND_L), down(b'z' as u32), up(b'z' as u32), up(COMMAND_L)],
+            Self::CmdShiftZ => vec![
+                down(COMMAND_L),
+                down(SHIFT_L),
+                down(b'z' as u32),
+                up(b'z' as u32),
+                up(SHIFT_L),
+                up(COMMAND_L),
+            ],
+            Self::CmdQ => vec![down(COMMAND_L), down(b'q' as u32), up(b'q' as u32), up(COMMAND_L)],
+            Self::CmdW => vec![down(COMMAND_L), down(b'w' as u32), up(b'w' as u32), up(COMMAND_L)],
+            Self::CmdN => vec![down(COMMAND_L), down(b'n' as u32), up(b'n' as u32), up(COMMAND_L)],
+            Self::CmdS => vec![down(COMMAND_L), down(b's' as u32), up(b's' as u32), up(COMMAND_L)],
+            Self::CmdT => vec![down(COMMAND_L), down(b't' as u32), up(b't' as u32), up(COMMAND_L)],
+            Self::ForceQuit => vec![
+                down(COMMAND_L),
+                down(OPTION_L),
+                down(0xff1b),
+                up(0xff1b),
+                up(OPTION_L),
+                up(COMMAND_L),
+            ],
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -66,6 +66,25 @@ pub enum ViewMode {
     #[default]
     Fit,
     ActualSize,
+    Stretch,
+}
+
+impl ViewMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fit => "Fit",
+            Self::ActualSize => "Actual Size",
+            Self::Stretch => "Stretch",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Fit => Self::ActualSize,
+            Self::ActualSize => Self::Stretch,
+            Self::Stretch => Self::Fit,
+        }
+    }
 }
 
 /// Logical-coordinate rectangle describing where the remote image is drawn,
@@ -116,6 +135,7 @@ impl Viewport {
                 let py = pan.1.clamp(-max_pan_y, max_pan_y);
                 (w, h, base_x + px, base_y + py)
             }
+            ViewMode::Stretch => (cw, ch, 0.0, 0.0),
         };
 
         Self {

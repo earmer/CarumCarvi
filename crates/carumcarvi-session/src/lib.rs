@@ -18,5 +18,5 @@ pub use error::{Error, ErrorKind, Result};
 pub use framebuffer::Framebuffer;
 pub use geometry::{Extent, Rect, ViewMode, Viewport};
 pub use input::{InputCommand, command_tab_sequence, key_name_to_keysym};
-pub use rfb::ServerInfo;
+pub use rfb::{CursorImage, ServerInfo};
 pub use session::{ClientCommand, SessionEvent, SessionHandle, SessionMode};

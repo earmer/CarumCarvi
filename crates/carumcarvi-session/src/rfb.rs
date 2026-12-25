@@ -269,8 +269,21 @@ pub fn desktop_name(bytes: &[u8], apple_extended: bool) -> Result<String> {
         .to_owned())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CursorImage {
+    pub width: u16,
+    pub height: u16,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    pub rgba: Vec<u8>,
+}
+
 pub enum ServerMessage {
-    Update { changed: bool, resized: bool },
+    Update {
+        changed: bool,
+        resized: bool,
+        cursor: Option<Option<CursorImage>>,
+    },
     Clipboard(ClipboardPacket),
     Other,
 }
@@ -330,6 +343,7 @@ impl Decoder {
         let count = usize::from(u16_be(reader)?);
         let mut changed = false;
         let mut resized = false;
+        let mut cursor_update: Option<Option<CursorImage>> = None;
         for index in 0..count {
             if index >= 4096 {
                 return Err(proto("Too many rectangles in one update"));
@@ -386,15 +400,65 @@ impl Decoder {
                     if rect.width > 512 || rect.height > 512 {
                         return Err(proto("Remote cursor exceeds size limit"));
                     }
-                    let mask = rect.width.div_ceil(8) as usize * rect.height as usize;
-                    let length = if encoding == -239 {
-                        rect.width as usize * rect.height as usize * 4 + mask
-                    } else if rect.width > 0 && rect.height > 0 {
-                        6 + mask * 2
+                    let w = rect.width as usize;
+                    let h = rect.height as usize;
+                    let mask_row = rect.width.div_ceil(8) as usize;
+                    let mask_len = mask_row * h;
+                    if w == 0 || h == 0 {
+                        cursor_update = Some(None);
+                    } else if encoding == -239 {
+                        // RichCursor: w * h * 4 BGRX pixels + 1-bit transparency mask
+                        let pix = bounded_bytes(reader, w * h * 4, 512 * 512 * 4)?;
+                        let mask = bounded_bytes(reader, mask_len, 512 * 64)?;
+                        let mut rgba = Vec::with_capacity(w * h * 4);
+                        for y in 0..h {
+                            for x in 0..w {
+                                let i = (y * w + x) * 4;
+                                let m = (mask[y * mask_row + x / 8] >> (7 - (x % 8))) & 1;
+                                rgba.extend_from_slice(&[
+                                    pix[i + 2],
+                                    pix[i + 1],
+                                    pix[i],
+                                    if m != 0 { 255 } else { 0 },
+                                ]);
+                            }
+                        }
+                        cursor_update = Some(Some(CursorImage {
+                            width: rect.width as u16,
+                            height: rect.height as u16,
+                            hotspot_x: (rect.x as u16).min(rect.width.saturating_sub(1) as u16),
+                            hotspot_y: (rect.y as u16).min(rect.height.saturating_sub(1) as u16),
+                            rgba,
+                        }));
                     } else {
-                        0
-                    };
-                    skip(reader, length)?;
+                        // XCursor: 6 bytes fg/bg RGB + bitmap + mask
+                        let colors = bounded_bytes(reader, 6, 6)?;
+                        let bitmap = bounded_bytes(reader, mask_len, 512 * 64)?;
+                        let mask = bounded_bytes(reader, mask_len, 512 * 64)?;
+                        let fg = [colors[0], colors[1], colors[2], 255];
+                        let bg = [colors[3], colors[4], colors[5], 255];
+                        let mut rgba = Vec::with_capacity(w * h * 4);
+                        for y in 0..h {
+                            for x in 0..w {
+                                let byte_idx = y * mask_row + x / 8;
+                                let shift = 7 - (x % 8);
+                                let m = (mask[byte_idx] >> shift) & 1;
+                                if m == 0 {
+                                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                                } else {
+                                    let b = (bitmap[byte_idx] >> shift) & 1;
+                                    rgba.extend_from_slice(if b != 0 { &fg } else { &bg });
+                                }
+                            }
+                        }
+                        cursor_update = Some(Some(CursorImage {
+                            width: rect.width as u16,
+                            height: rect.height as u16,
+                            hotspot_x: (rect.x as u16).min(rect.width.saturating_sub(1) as u16),
+                            hotspot_y: (rect.y as u16).min(rect.height.saturating_sub(1) as u16),
+                            rgba,
+                        }));
+                    }
                 }
                 0 => {
                     rect.validate(self.frame.size)?;
@@ -430,7 +494,11 @@ impl Decoder {
                 _ => return Err(proto(format!("Unrequested encoding {encoding}"))),
             }
         }
-        Ok(ServerMessage::Update { changed, resized })
+        Ok(ServerMessage::Update {
+            changed,
+            resized,
+            cursor: cursor_update,
+        })
     }
 
     fn hextile(&mut self, reader: &mut impl Read, rect: Rect) -> Result<()> {

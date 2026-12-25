@@ -1,4 +1,5 @@
 use std::{
+    io::BufReader,
     net::Shutdown,
     sync::{
         Arc,
@@ -18,7 +19,7 @@ use crate::{
     framebuffer::Framebuffer,
     geometry::Extent,
     input::{self, InputCommand},
-    rfb::{self, Decoder, ServerInfo, ServerMessage},
+    rfb::{self, CursorImage, Decoder, ServerInfo, ServerMessage},
 };
 
 /// Connection mode selectable from the Session menu.
@@ -45,6 +46,12 @@ pub enum ClientCommand {
         credentials: Credentials,
     },
     Input(InputCommand),
+    Scroll {
+        x: u16,
+        y: u16,
+        dx: f32,
+        dy: f32,
+    },
     SendCommandTab,
     SetClipboardSharing(bool),
     LocalClipboardText(String),
@@ -60,6 +67,7 @@ pub enum SessionEvent {
     },
     Connected(ServerInfo),
     Frame(Framebuffer),
+    Cursor(Option<CursorImage>),
     RemoteClipboardText(String),
     Failed {
         mode: SessionMode,
@@ -115,6 +123,24 @@ impl Drop for SessionHandle {
     }
 }
 
+fn wait_for_auth(
+    cmd_rx: &Receiver<ClientCommand>,
+    cancelled: &AtomicBool,
+) -> Option<(AuthMode, Credentials)> {
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        match cmd_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(ClientCommand::ChooseAuth { mode, credentials }) => return Some((mode, credentials)),
+            Ok(ClientCommand::Disconnect) => return None,
+            Ok(_) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
 fn run_session(
     endpoint: Endpoint,
     mode: SessionMode,
@@ -125,31 +151,210 @@ fn run_session(
     let _ = evt_tx.send(SessionEvent::Connecting);
 
     match mode {
-        SessionMode::HighPerformance => {
-            #[cfg(feature = "hps")]
-            let res = crate::hps::probe_hps(&endpoint, &cancelled);
-            #[cfg(not(feature = "hps"))]
-            let res: Result<()> = Err(Error::new(ErrorKind::HpsUnavailable));
+        SessionMode::HighPerformance => run_hps_session(endpoint, cmd_rx, evt_tx, cancelled),
+        SessionMode::Standard => run_standard_session(endpoint, cmd_rx, evt_tx, cancelled),
+    }
+}
 
-            if cancelled.load(Ordering::Relaxed) {
-                let _ = evt_tx.send(SessionEvent::Disconnected);
-                return;
-            }
-            if let Err(error) = res {
-                let _ = evt_tx.send(SessionEvent::Failed { mode, error });
-            }
-            return;
-        }
-        SessionMode::Standard => {}
+fn run_hps_session(
+    endpoint: Endpoint,
+    cmd_rx: Receiver<ClientCommand>,
+    evt_tx: Sender<SessionEvent>,
+    cancelled: Arc<AtomicBool>,
+) {
+    #[cfg(not(feature = "hps"))]
+    {
+        let _ = (endpoint, cmd_rx, cancelled);
+        let _ = evt_tx.send(SessionEvent::Failed {
+            mode: SessionMode::HighPerformance,
+            error: Error::new(ErrorKind::HpsUnavailable),
+        });
+        return;
     }
 
+    #[cfg(feature = "hps")]
+    {
+        let stream = match rfb::connect_tcp(&endpoint, &cancelled) {
+            Ok(s) => s,
+            Err(error) => {
+                if cancelled.load(Ordering::Relaxed) || *error.kind() == ErrorKind::Cancelled {
+                    let _ = evt_tx.send(SessionEvent::Disconnected);
+                } else {
+                    let _ = evt_tx.send(SessionEvent::Failed {
+                        mode: SessionMode::HighPerformance,
+                        error,
+                    });
+                }
+                return;
+            }
+        };
+
+        if cancelled.load(Ordering::Relaxed) {
+            let _ = stream.shutdown(Shutdown::Both);
+            let _ = evt_tx.send(SessionEvent::Disconnected);
+            return;
+        }
+
+        if evt_tx
+            .send(SessionEvent::AuthRequired {
+                offered: vec![AuthMode::MacLogin],
+                selected: AuthMode::MacLogin,
+            })
+            .is_err()
+        {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+
+        let Some((_mode, credentials)) = wait_for_auth(&cmd_rx, &cancelled) else {
+            let _ = stream.shutdown(Shutdown::Both);
+            let _ = evt_tx.send(SessionEvent::Disconnected);
+            return;
+        };
+
+        let mut client = match crate::hps::Client::open(stream, &credentials) {
+            Ok(c) => c,
+            Err(error) => {
+                if !cancelled.load(Ordering::Relaxed) {
+                    let _ = evt_tx.send(SessionEvent::Failed {
+                        mode: SessionMode::HighPerformance,
+                        error,
+                    });
+                } else {
+                    let _ = evt_tx.send(SessionEvent::Disconnected);
+                }
+                return;
+            }
+        };
+        drop(credentials);
+
+        config::save_last_endpoint(&endpoint.to_string());
+        if evt_tx.send(SessionEvent::Connected(client.info.clone())).is_err() {
+            client.shutdown();
+            return;
+        }
+
+        let mut clipboard = ClipboardSync::default();
+        clipboard.set_utf8(true);
+
+        loop {
+            if cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+
+            let mut disconnect = false;
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                match cmd {
+                    ClientCommand::Input(input_cmd) => {
+                        if client.input(input_cmd).is_err() {
+                            disconnect = true;
+                            break;
+                        }
+                    }
+                    ClientCommand::Scroll { x, y, dx, dy } => {
+                        if client.scroll(x, y, dx, dy).is_err() {
+                            disconnect = true;
+                            break;
+                        }
+                    }
+                    ClientCommand::SendCommandTab => {
+                        for ev in input::command_tab_sequence() {
+                            if client.input(ev).is_err() {
+                                disconnect = true;
+                                break;
+                            }
+                        }
+                    }
+                    ClientCommand::SetClipboardSharing(enabled) => {
+                        clipboard.set_enabled(enabled);
+                        let _ = client.share_clipboard(enabled);
+                    }
+                    ClientCommand::LocalClipboardText(text) => {
+                        if let Some(clean) = clipboard.prepare_send(&text) {
+                            let _ = client.send_clipboard(&clean);
+                        }
+                    }
+                    ClientCommand::Disconnect => {
+                        disconnect = true;
+                        break;
+                    }
+                    ClientCommand::ChooseAuth { .. } => {}
+                }
+            }
+            if disconnect {
+                break;
+            }
+
+            match client.poll() {
+                Ok(Some(frame)) => {
+                    if evt_tx.send(SessionEvent::Frame(frame)).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if !cancelled.load(Ordering::Relaxed) {
+                        let _ = evt_tx.send(SessionEvent::Failed {
+                            mode: SessionMode::HighPerformance,
+                            error,
+                        });
+                    }
+                    client.shutdown();
+                    return;
+                }
+            }
+
+            if let Some(cursor_update) = client.take_cursor() {
+                let img = match cursor_update {
+                    crate::hps::cursor::Update::Image(c) => Some(CursorImage {
+                        width: c.width,
+                        height: c.height,
+                        hotspot_x: c.hotspot_x,
+                        hotspot_y: c.hotspot_y,
+                        rgba: c.rgba.clone(),
+                    }),
+                    crate::hps::cursor::Update::Hidden => None,
+                };
+                if evt_tx.send(SessionEvent::Cursor(img)).is_err() {
+                    break;
+                }
+            }
+
+            if let Some(remote_text) = client.take_clipboard() {
+                if let Some(clean) = clipboard.accept_remote(&remote_text) {
+                    if evt_tx
+                        .send(SessionEvent::RemoteClipboardText(clean))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+
+            thread::sleep(Duration::from_millis(4));
+        }
+
+        client.shutdown();
+        let _ = evt_tx.send(SessionEvent::Disconnected);
+    }
+}
+
+fn run_standard_session(
+    endpoint: Endpoint,
+    cmd_rx: Receiver<ClientCommand>,
+    evt_tx: Sender<SessionEvent>,
+    cancelled: Arc<AtomicBool>,
+) {
     let mut stream = match rfb::connect_tcp(&endpoint, &cancelled) {
         Ok(s) => s,
         Err(error) => {
             if cancelled.load(Ordering::Relaxed) || *error.kind() == ErrorKind::Cancelled {
                 let _ = evt_tx.send(SessionEvent::Disconnected);
             } else {
-                let _ = evt_tx.send(SessionEvent::Failed { mode, error });
+                let _ = evt_tx.send(SessionEvent::Failed {
+                    mode: SessionMode::Standard,
+                    error,
+                });
             }
             return;
         }
@@ -165,7 +370,10 @@ fn run_session(
         Ok(n) => n,
         Err(error) => {
             let _ = stream.shutdown(Shutdown::Both);
-            let _ = evt_tx.send(SessionEvent::Failed { mode, error });
+            let _ = evt_tx.send(SessionEvent::Failed {
+                mode: SessionMode::Standard,
+                error,
+            });
             return;
         }
     };
@@ -178,29 +386,14 @@ fn run_session(
         })
         .is_err()
     {
+        let _ = stream.shutdown(Shutdown::Both);
         return;
     }
 
-    let (chosen_mode, credentials) = loop {
-        if cancelled.load(Ordering::Relaxed) {
-            let _ = stream.shutdown(Shutdown::Both);
-            let _ = evt_tx.send(SessionEvent::Disconnected);
-            return;
-        }
-        match cmd_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(ClientCommand::ChooseAuth { mode, credentials }) => break (mode, credentials),
-            Ok(ClientCommand::Disconnect) => {
-                let _ = stream.shutdown(Shutdown::Both);
-                let _ = evt_tx.send(SessionEvent::Disconnected);
-                return;
-            }
-            Ok(_) => continue,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = stream.shutdown(Shutdown::Both);
-                return;
-            }
-        }
+    let Some((chosen_mode, credentials)) = wait_for_auth(&cmd_rx, &cancelled) else {
+        let _ = stream.shutdown(Shutdown::Both);
+        let _ = evt_tx.send(SessionEvent::Disconnected);
+        return;
     };
 
     let info = match rfb::authenticate_and_init(&mut stream, &negotiated, chosen_mode, &credentials)
@@ -208,7 +401,10 @@ fn run_session(
         Ok(info) => info,
         Err(error) => {
             let _ = stream.shutdown(Shutdown::Both);
-            let _ = evt_tx.send(SessionEvent::Failed { mode, error });
+            let _ = evt_tx.send(SessionEvent::Failed {
+                mode: SessionMode::Standard,
+                error,
+            });
             return;
         }
     };
@@ -216,114 +412,211 @@ fn run_session(
 
     config::save_last_endpoint(&endpoint.to_string());
 
-    let mut frame_size = info.size;
+    let read_stream = match stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = stream.shutdown(Shutdown::Both);
+            let _ = evt_tx.send(SessionEvent::Failed {
+                mode: SessionMode::Standard,
+                error: Error::from(e),
+            });
+            return;
+        }
+    };
+
+    // Blocking read timeout: prevents partial-message misalignment from short polls.
+    let _ = read_stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let initial_size = info.size;
     if evt_tx.send(SessionEvent::Connected(info)).is_err() {
         let _ = stream.shutdown(Shutdown::Both);
         return;
     }
 
-    // Use short read timeouts so input, clipboard, and cancellation stay responsive.
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(16)));
-    let mut decoder = Decoder::new(frame_size);
-    let mut clipboard = ClipboardSync::default();
-    let mut last_request = Instant::now();
-    let mut last_emit = Instant::now() - Duration::from_millis(32);
-
-    loop {
-        if cancelled.load(Ordering::Relaxed) {
-            break;
+    let clipboard_state = Arc::new(std::sync::Mutex::new(ClipboardSync::default()));
+    let reader_clipboard = clipboard_state.clone();
+    let reader_cancel = cancelled.clone();
+    let reader_evt = evt_tx.clone();
+    let reader_writer = match stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = stream.shutdown(Shutdown::Both);
+            let _ = evt_tx.send(SessionEvent::Failed {
+                mode: SessionMode::Standard,
+                error: Error::from(e),
+            });
+            return;
         }
+    };
 
-        // Drain pending UI commands first so input feels immediate.
-        let mut disconnect = false;
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                ClientCommand::Input(input_cmd) => {
-                    if input_cmd.write(&mut stream).is_err() {
-                        disconnect = true;
-                        break;
-                    }
+    // Dedicated blocking reader thread: never drops or misaligns partial RFB messages.
+    let reader_thread = thread::Builder::new()
+        .name("carumcarvi-rfb-read".into())
+        .spawn(move || {
+            let mut reader = BufReader::with_capacity(64 * 1024, read_stream);
+            let mut write_req = reader_writer;
+            let mut decoder = Decoder::new(initial_size);
+            let mut frame_size = initial_size;
+            let mut last_emit = Instant::now() - Duration::from_millis(32);
+
+            loop {
+                if reader_cancel.load(Ordering::Relaxed) {
+                    break;
                 }
-                ClientCommand::SendCommandTab => {
-                    for ev in input::command_tab_sequence() {
-                        if ev.write(&mut stream).is_err() {
-                            disconnect = true;
+                let clip_enabled = reader_clipboard
+                    .lock()
+                    .map(|c| c.is_enabled())
+                    .unwrap_or(false);
+
+                match decoder.read_message(&mut reader, clip_enabled) {
+                    Ok(ServerMessage::Update {
+                        changed,
+                        resized,
+                        cursor,
+                    }) => {
+                        if let Some(c) = cursor {
+                            let _ = reader_evt.send(SessionEvent::Cursor(c));
+                        }
+                        if resized {
+                            frame_size = decoder.frame.size;
+                        }
+                        if changed && (resized || last_emit.elapsed() >= Duration::from_millis(16))
+                        {
+                            last_emit = Instant::now();
+                            if reader_evt
+                                .send(SessionEvent::Frame(decoder.frame.clone()))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        if request_update(&mut write_req, frame_size, !resized).is_err() {
                             break;
                         }
                     }
-                }
-                ClientCommand::SetClipboardSharing(enabled) => {
-                    clipboard.set_enabled(enabled);
-                    if enabled {
-                        let _ = clipboard::write_caps(&mut stream);
+                    Ok(ServerMessage::Clipboard(packet)) => match packet {
+                        ClipboardPacket::Caps { utf8 } => {
+                            if let Ok(mut c) = reader_clipboard.lock() {
+                                c.set_utf8(utf8);
+                            }
+                        }
+                        ClipboardPacket::RequestText => {
+                            if clip_enabled {
+                                let _ = clipboard::write_request_text(&mut write_req);
+                            }
+                        }
+                        ClipboardPacket::Text(text) => {
+                            let accepted = reader_clipboard
+                                .lock()
+                                .ok()
+                                .and_then(|mut c| c.accept_remote(&text));
+                            if let Some(clean) = accepted {
+                                if reader_evt
+                                    .send(SessionEvent::RemoteClipboardText(clean))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        ClipboardPacket::Ignored => {}
+                    },
+                    Ok(ServerMessage::Other) => {}
+                    Err(err) if *err.kind() == ErrorKind::TimedOut => {
+                        if request_update(&mut write_req, frame_size, true).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        if !reader_cancel.load(Ordering::Relaxed) {
+                            let _ = reader_evt.send(SessionEvent::Failed {
+                                mode: SessionMode::Standard,
+                                error,
+                            });
+                        }
+                        let _ = write_req.shutdown(Shutdown::Both);
+                        return;
                     }
                 }
-                ClientCommand::LocalClipboardText(text) => {
-                    if let Some(to_send) = clipboard.prepare_send(&text) {
-                        let _ = clipboard::write_text(&mut stream, &to_send, clipboard.supports_utf8());
-                    }
-                }
-                ClientCommand::Disconnect => {
-                    disconnect = true;
+            }
+            let _ = write_req.shutdown(Shutdown::Both);
+        })
+        .ok();
+
+    // Writer / command loop: sends input immediately without waiting on framebuffer decode.
+    while !cancelled.load(Ordering::Relaxed) {
+        match cmd_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(ClientCommand::Input(input_cmd)) => {
+                if input_cmd.write(&mut stream).is_err() {
                     break;
                 }
-                ClientCommand::ChooseAuth { .. } => {}
             }
-        }
-        if disconnect {
-            break;
-        }
-
-        match decoder.read_message(&mut stream, clipboard.is_enabled()) {
-            Ok(ServerMessage::Update { changed, resized }) => {
-                if resized {
-                    frame_size = decoder.frame.size;
-                }
-                if changed && (resized || last_emit.elapsed() >= Duration::from_millis(16)) {
-                    last_emit = Instant::now();
-                    if evt_tx.send(SessionEvent::Frame(decoder.frame.clone())).is_err() {
+            Ok(ClientCommand::Scroll { x, y, dx, dy }) => {
+                let btn = if dy > 0.0 {
+                    8u8
+                } else if dy < 0.0 {
+                    16u8
+                } else if dx > 0.0 {
+                    32u8
+                } else if dx < 0.0 {
+                    64u8
+                } else {
+                    0
+                };
+                if btn != 0 {
+                    let press = InputCommand::Pointer {
+                        x,
+                        y,
+                        buttons: btn,
+                    };
+                    let release = InputCommand::Pointer { x, y, buttons: 0 };
+                    if press.write(&mut stream).is_err() || release.write(&mut stream).is_err() {
                         break;
                     }
                 }
-                let _ = request_update(&mut stream, frame_size, !resized);
-                last_request = Instant::now();
             }
-            Ok(ServerMessage::Clipboard(packet)) => match packet {
-                ClipboardPacket::Caps { utf8 } => {
-                    clipboard.set_utf8(utf8);
-                }
-                ClipboardPacket::RequestText => {
-                    if clipboard.is_enabled() {
-                        let _ = clipboard::write_request_text(&mut stream);
-                    }
-                }
-                ClipboardPacket::Text(text) => {
-                    if let Some(clean) = clipboard.accept_remote(&text) {
-                        let _ = evt_tx.send(SessionEvent::RemoteClipboardText(clean));
-                    }
-                }
-                ClipboardPacket::Ignored => {}
-            },
-            Ok(ServerMessage::Other) => {}
-            Err(err) if *err.kind() == ErrorKind::TimedOut => {
-                if last_request.elapsed() >= Duration::from_millis(50) {
-                    if request_update(&mut stream, frame_size, true).is_err() {
+            Ok(ClientCommand::SendCommandTab) => {
+                let mut failed = false;
+                for ev in input::command_tab_sequence() {
+                    if ev.write(&mut stream).is_err() {
+                        failed = true;
                         break;
                     }
-                    last_request = Instant::now();
+                }
+                if failed {
+                    break;
                 }
             }
-            Err(error) => {
-                if !cancelled.load(Ordering::Relaxed) {
-                    let _ = evt_tx.send(SessionEvent::Failed { mode, error });
+            Ok(ClientCommand::SetClipboardSharing(enabled)) => {
+                if let Ok(mut c) = clipboard_state.lock() {
+                    c.set_enabled(enabled);
                 }
-                let _ = stream.shutdown(Shutdown::Both);
-                return;
+                if enabled {
+                    let _ = clipboard::write_caps(&mut stream);
+                }
             }
+            Ok(ClientCommand::LocalClipboardText(text)) => {
+                let send_payload = clipboard_state
+                    .lock()
+                    .ok()
+                    .and_then(|mut c| c.prepare_send(&text).map(|t| (t, c.supports_utf8())));
+                if let Some((to_send, utf8)) = send_payload {
+                    let _ = clipboard::write_text(&mut stream, &to_send, utf8);
+                }
+            }
+            Ok(ClientCommand::Disconnect) => break,
+            Ok(ClientCommand::ChooseAuth { .. }) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
+    cancelled.store(true, Ordering::Relaxed);
     let _ = stream.shutdown(Shutdown::Both);
+    if let Some(t) = reader_thread {
+        let _ = t.join();
+    }
     let _ = evt_tx.send(SessionEvent::Disconnected);
 }
 

@@ -4,9 +4,9 @@ use std::{
 };
 
 use carumcarvi_session::{
-    AuthMode, ClientCommand, Credentials, Endpoint, ErrorKind, Framebuffer, InputCommand,
-    ServerInfo, SessionEvent, SessionHandle, SessionMode, ViewMode, Viewport, key_name_to_keysym,
-    load_last_endpoint,
+    AuthMode, ClientCommand, Credentials, CursorImage, Endpoint, ErrorKind, Framebuffer,
+    InputCommand, ServerInfo, SessionEvent, SessionHandle, SessionMode, ViewMode, Viewport,
+    key_name_to_keysym, load_last_endpoint,
 };
 use gpui::{
     App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement,
@@ -64,6 +64,8 @@ enum AppScreen {
         clipboard_enabled: bool,
         frame: Option<Framebuffer>,
         image: Option<Arc<RenderImage>>,
+        cursor: Option<(CursorImage, Arc<RenderImage>)>,
+        pointer_pos: Option<(f32, f32)>,
         held_buttons: u8,
         held_keys: Vec<u32>,
         last_local_clipboard: Option<String>,
@@ -293,6 +295,8 @@ impl CarumCarviApp {
                                     clipboard_enabled: false,
                                     frame: None,
                                     image: None,
+                                    cursor: None,
+                                    pointer_pos: None,
                                     held_buttons: 0,
                                     held_keys: Vec::new(),
                                     last_local_clipboard: None,
@@ -313,6 +317,21 @@ impl CarumCarviApp {
                                         *image = Some(ri);
                                     }
                                     *frame = Some(fb);
+                                }
+                            }
+                            SessionEvent::Cursor(next_cursor) => {
+                                if let AppScreen::Connected { cursor, .. } = &mut app.screen {
+                                    *cursor = next_cursor.and_then(|c| {
+                                        let rgba = RgbaImage::from_raw(
+                                            u32::from(c.width),
+                                            u32::from(c.height),
+                                            c.rgba.clone(),
+                                        )?;
+                                        let ri = Arc::new(RenderImage::new(smallvec![
+                                            ImageFrame::new(rgba)
+                                        ]));
+                                        Some((c, ri))
+                                    });
                                 }
                             }
                             SessionEvent::RemoteClipboardText(text) => {
@@ -654,7 +673,7 @@ impl CarumCarviApp {
         let ch = f32::from(bounds.height);
         let dpr = window.scale_factor();
 
-        let (image, vp, full_screen, encrypted) = match &mut self.screen {
+        let (image, vp, cursor_draw, full_screen, encrypted) = match &mut self.screen {
             AppScreen::Connected {
                 info,
                 view_mode,
@@ -662,6 +681,8 @@ impl CarumCarviApp {
                 full_screen,
                 frame,
                 image,
+                cursor,
+                pointer_pos,
                 last_viewport,
                 last_canvas_size,
                 ..
@@ -671,7 +692,18 @@ impl CarumCarviApp {
                     .as_ref()
                     .map(|fb| Viewport::compute(fb.size, cw, ch, dpr, *view_mode, *pan));
                 *last_viewport = vp;
-                (image.clone(), vp, *full_screen, info.encrypted)
+                let cursor_draw = cursor.as_ref().zip(*pointer_pos).zip(vp).map(
+                    |(((c, ri), (px_x, px_y)), vp)| {
+                        let sx = vp.width / vp.source.width as f32;
+                        let sy = vp.height / vp.source.height as f32;
+                        let w = (f32::from(c.width) * sx).max(1.0);
+                        let h = (f32::from(c.height) * sy).max(1.0);
+                        let left = px_x - f32::from(c.hotspot_x) * sx;
+                        let top = px_y - f32::from(c.hotspot_y) * sy;
+                        (ri.clone(), left, top, w, h)
+                    },
+                );
+                (image.clone(), vp, cursor_draw, *full_screen, info.encrypted)
             }
             _ => unreachable!(),
         };
@@ -735,13 +767,19 @@ impl CarumCarviApp {
                     dragging_pan,
                     pan,
                     held_buttons,
+                    pointer_pos,
+                    cursor,
                     ..
                 } = &mut this.screen
                 {
+                    *pointer_pos = Some((x, y));
                     if let Some((sx, sy, ox, oy)) = *dragging_pan {
                         *pan = (ox + (x - sx), oy + (y - sy));
                         cx.notify();
                         return;
+                    }
+                    if cursor.is_some() {
+                        cx.notify();
                     }
                     *held_buttons != 0
                 } else {
@@ -764,22 +802,12 @@ impl CarumCarviApp {
                         return;
                     }
                 }
-                let btn = if f32::from(delta.y) > 0.0 {
-                    8u8
-                } else if f32::from(delta.y) < 0.0 {
-                    16u8
-                } else if f32::from(delta.x) > 0.0 {
-                    32u8
-                } else if f32::from(delta.x) < 0.0 {
-                    64u8
-                } else {
-                    0
-                };
-                if btn != 0 {
+                let dx = f32::from(delta.x);
+                let dy = f32::from(delta.y);
+                if dx != 0.0 || dy != 0.0 {
                     if let (
                         Some(session),
                         AppScreen::Connected {
-                            held_buttons,
                             last_viewport: Some(vp),
                             ..
                         },
@@ -788,16 +816,12 @@ impl CarumCarviApp {
                         if let Some((rx, ry)) =
                             vp.to_remote(f32::from(ev.position.x), f32::from(ev.position.y), false)
                         {
-                            session.send(ClientCommand::Input(InputCommand::Pointer {
+                            session.send(ClientCommand::Scroll {
                                 x: rx,
                                 y: ry,
-                                buttons: *held_buttons | btn,
-                            }));
-                            session.send(ClientCommand::Input(InputCommand::Pointer {
-                                x: rx,
-                                y: ry,
-                                buttons: *held_buttons,
-                            }));
+                                dx,
+                                dy,
+                            });
                         }
                     }
                 }
@@ -849,6 +873,17 @@ impl CarumCarviApp {
                         .w(px(vp.width))
                         .h(px(vp.height))
                         .child(img(img_src).size_full().object_fit(ObjectFit::Fill)),
+                )
+            })
+            .when_some(cursor_draw, |el, (cur_img, left, top, w, h)| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(w))
+                        .h(px(h))
+                        .child(img(cur_img).size_full().object_fit(ObjectFit::Fill)),
                 )
             })
             .when(!encrypted, |el| {

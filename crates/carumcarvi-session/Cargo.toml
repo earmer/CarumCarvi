@@ -8,17 +8,37 @@ description = "Headless VNC (RFB) and Apple High Performance session library for
 
 [features]
 default = ["hps"]
-hps = ["dep:carumcarvi-hevc"]
+hps = [
+    "dep:carumcarvi-hevc",
+    "dep:ctr",
+    "dep:hmac",
+    "dep:plist",
+    "dep:rand",
+    "dep:rsa",
+    "dep:sha1",
+    "dep:socket2",
+    "dep:subtle",
+    "dep:uuid",
+]
 
 [dependencies]
 aes = { version = "0.8", features = ["zeroize"] }
 carumcarvi-hevc = { path = "../carumcarvi-hevc", optional = true }
 crypto-bigint = { version = "0.7", features = ["alloc", "zeroize"] }
+ctr = { version = "0.9", optional = true }
 des = { version = "0.8", features = ["zeroize"] }
 dirs = "6"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 getrandom = "0.3"
+hmac = { version = "0.12", optional = true }
 md-5 = "0.10"
+plist = { version = "1.8", optional = true }
+rand = { version = "0.8", optional = true }
+rsa = { version = "0.9", optional = true }
+sha1 = { version = "0.10", optional = true }
+socket2 = { version = "0.6", optional = true }
+subtle = { version = "2", optional = true }
 thiserror = "2"
+uuid = { version = "1", features = ["v4"], optional = true }
 zeroize = { version = "1", features = ["derive"] }
 zune-jpeg = "0.5"

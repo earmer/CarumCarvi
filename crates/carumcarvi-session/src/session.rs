@@ -243,50 +243,60 @@ fn run_hps_session(
             }
 
             let mut disconnect = false;
-            while let Ok(cmd) = cmd_rx.try_recv() {
-                match cmd {
-                    ClientCommand::Input(input_cmd) => {
-                        if client.input(input_cmd).is_err() {
-                            disconnect = true;
-                            break;
-                        }
-                    }
-                    ClientCommand::Scroll { x, y, dx, dy } => {
-                        if client.scroll(x, y, dx, dy).is_err() {
-                            disconnect = true;
-                            break;
-                        }
-                    }
-                    ClientCommand::SendCommandTab => {
-                        for ev in input::command_tab_sequence() {
-                            if client.input(ev).is_err() {
-                                disconnect = true;
-                                break;
+            let mut did_work = false;
+            let drain_cmds = |client: &mut crate::hps::Client,
+                              clipboard: &mut ClipboardSync,
+                              did_work: &mut bool|
+             -> bool {
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    *did_work = true;
+                    match cmd {
+                        ClientCommand::Input(input_cmd) => {
+                            if client.input(input_cmd).is_err() {
+                                return false;
                             }
                         }
-                    }
-                    ClientCommand::SetClipboardSharing(enabled) => {
-                        clipboard.set_enabled(enabled);
-                        let _ = client.share_clipboard(enabled);
-                    }
-                    ClientCommand::LocalClipboardText(text) => {
-                        if let Some(clean) = clipboard.prepare_send(&text) {
-                            let _ = client.send_clipboard(&clean);
+                        ClientCommand::Scroll { x, y, dx, dy } => {
+                            if client.scroll(x, y, dx, dy).is_err() {
+                                return false;
+                            }
                         }
+                        ClientCommand::SendCommandTab => {
+                            for ev in input::command_tab_sequence() {
+                                if client.input(ev).is_err() {
+                                    return false;
+                                }
+                            }
+                        }
+                        ClientCommand::SetClipboardSharing(enabled) => {
+                            clipboard.set_enabled(enabled);
+                            let _ = client.share_clipboard(enabled);
+                        }
+                        ClientCommand::LocalClipboardText(text) => {
+                            if let Some(clean) = clipboard.prepare_send(&text) {
+                                let _ = client.send_clipboard(&clean);
+                            }
+                        }
+                        ClientCommand::Disconnect => return false,
+                        ClientCommand::ChooseAuth { .. } => {}
                     }
-                    ClientCommand::Disconnect => {
-                        disconnect = true;
-                        break;
-                    }
-                    ClientCommand::ChooseAuth { .. } => {}
                 }
-            }
-            if disconnect {
+                true
+            };
+
+            if !drain_cmds(&mut client, &mut clipboard, &mut did_work) {
                 break;
             }
 
-            match client.poll() {
+            match client.poll_with_input(|c| {
+                let ok = drain_cmds(c, &mut clipboard, &mut did_work);
+                if !ok {
+                    disconnect = true;
+                }
+                ok
+            }) {
                 Ok(Some(frame)) => {
+                    did_work = true;
                     if evt_tx.send(SessionEvent::Frame(frame)).is_err() {
                         break;
                     }
@@ -303,8 +313,12 @@ fn run_hps_session(
                     return;
                 }
             }
+            if disconnect {
+                break;
+            }
 
             if let Some(cursor_update) = client.take_cursor() {
+                did_work = true;
                 let img = match cursor_update {
                     crate::hps::cursor::Update::Image(c) => Some(CursorImage {
                         width: c.width,
@@ -321,6 +335,7 @@ fn run_hps_session(
             }
 
             if let Some(remote_text) = client.take_clipboard() {
+                did_work = true;
                 if let Some(clean) = clipboard.accept_remote(&remote_text) {
                     if evt_tx
                         .send(SessionEvent::RemoteClipboardText(clean))
@@ -331,7 +346,9 @@ fn run_hps_session(
                 }
             }
 
-            thread::sleep(Duration::from_millis(4));
+            if !did_work {
+                thread::sleep(Duration::from_millis(1));
+            }
         }
 
         client.shutdown();

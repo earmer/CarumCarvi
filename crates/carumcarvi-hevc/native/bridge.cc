@@ -1,7 +1,9 @@
 #include "de265.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <new>
+#include <thread>
 
 namespace {
 constexpr int allocation_limit = -1;
@@ -59,6 +61,9 @@ void* nh_new(int* error) noexcept {
                             DE265_DECODER_PARAM_SUPPRESS_FAULTY_PICTURES, 1);
     de265_set_parameter_bool(decoder->context,
                             DE265_DECODER_PARAM_BOOL_SEI_CHECK_HASH, 1);
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int threads = static_cast<int>(std::clamp(hw == 0 ? 2u : hw, 2u, 4u));
+    de265_start_worker_threads(decoder->context, threads);
     return DE265_OK;
   });
   if (*error != DE265_OK) {

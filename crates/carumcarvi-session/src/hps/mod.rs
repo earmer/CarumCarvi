@@ -178,9 +178,11 @@ impl Client {
         let (mut channel, info) = Channel::bootstrap(stream, &key)?;
         drop(key);
 
-        // Single HEVC picture per frame, 30 fps, default server-managed bitrate, audio disabled.
+        // Adaptive HEVC stream: single picture per frame, 60 fps ceiling,
+        // server-managed bitrate (0 = uses full available bandwidth and adapts down),
+        // audio disabled.
         let offers = Offers::new(false, 0)?;
-        let configuration = offers.configuration(false)?;
+        let configuration = offers.configuration(true)?;
 
         let mut early = VecDeque::new();
         let mut early_bytes = 0usize;
@@ -365,7 +367,7 @@ impl Client {
 
     fn alternate_proposal(&mut self, now: Instant) -> Result<()> {
         self.offers = Offers::with_bank(true, false, 0)?;
-        self.configuration = self.offers.configuration(false)?;
+        self.configuration = self.offers.configuration(true)?;
         self.receiver = Srtp::new(&self.offers.video_receive);
         self.feedback = Srtcp::new(&self.offers.video_send);
         self.heartbeat = SrtpSender::new(&self.offers.audio_send, self.offers.audio_ssrc);
@@ -417,6 +419,15 @@ impl Client {
     }
 
     pub fn poll(&mut self) -> Result<Option<Framebuffer>> {
+        self.poll_with_input(|_| true)
+    }
+
+    /// Polls network/video and invokes `flush_input` before each HEVC frame decode
+    /// so keyboard/pointer events never stall behind a burst of video packets.
+    pub fn poll_with_input(
+        &mut self,
+        mut flush_input: impl FnMut(&mut Self) -> bool,
+    ) -> Result<Option<Framebuffer>> {
         let now = Instant::now();
         for notice in self.channel.poll()? {
             match notice {
@@ -552,6 +563,9 @@ impl Client {
         }
 
         for unit in units {
+            if !flush_input(self) {
+                break;
+            }
             self.watchdog.expect_picture(now);
             if self.need_keyframe && !unit.random_access {
                 continue;

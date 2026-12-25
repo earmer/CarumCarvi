@@ -4,9 +4,9 @@ use std::{
 };
 
 use carumcarvi_session::{
-    AuthMode, ClientCommand, Credentials, CursorImage, Endpoint, ErrorKind, Framebuffer,
-    InputCommand, ServerInfo, SessionEvent, SessionHandle, SessionMode, ViewMode, Viewport,
-    key_name_to_keysym, load_last_endpoint,
+    AuthMode, ClientCommand, Credentials, CursorImage, Endpoint, ErrorKind, Extent, InputCommand,
+    ServerInfo, SessionEvent, SessionHandle, SessionMode, ViewMode, Viewport, key_name_to_keysym,
+    load_last_endpoint,
 };
 use gpui::{
     App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement,
@@ -45,6 +45,16 @@ enum StatusMessage {
     HpsFailed(SharedString),
 }
 
+/// GPUI `RenderImage` requires BGRA8 pixel order (see `gpui::assets::RenderImage`).
+/// Swaps R and B in place with zero extra allocation.
+fn rgba_to_bgra_render_image(width: u32, height: u32, mut pixels: Vec<u8>) -> Option<Arc<RenderImage>> {
+    for px in pixels.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let img = RgbaImage::from_raw(width, height, pixels)?;
+    Some(Arc::new(RenderImage::new(smallvec![ImageFrame::new(img)])))
+}
+
 enum AppScreen {
     Launch {
         connecting: bool,
@@ -61,8 +71,9 @@ enum AppScreen {
         pan: (f32, f32),
         dragging_pan: Option<(f32, f32, f32, f32)>,
         full_screen: bool,
+        show_top_controls: bool,
         clipboard_enabled: bool,
-        frame: Option<Framebuffer>,
+        frame_size: Option<Extent>,
         image: Option<Arc<RenderImage>>,
         cursor: Option<(CursorImage, Arc<RenderImage>)>,
         pointer_pos: Option<(f32, f32)>,
@@ -247,7 +258,7 @@ impl CarumCarviApp {
             let mut tick_count: u64 = 0;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(16))
+                    .timer(Duration::from_millis(4))
                     .await;
                 tick_count = tick_count.wrapping_add(1);
 
@@ -262,6 +273,7 @@ impl CarumCarviApp {
                     }
 
                     let mut changed = false;
+                    let mut latest_frame = None;
                     for ev in events {
                         changed = true;
                         match ev {
@@ -292,8 +304,9 @@ impl CarumCarviApp {
                                     pan: (0.0, 0.0),
                                     dragging_pan: None,
                                     full_screen: false,
+                                    show_top_controls: false,
                                     clipboard_enabled: false,
-                                    frame: None,
+                                    frame_size: None,
                                     image: None,
                                     cursor: None,
                                     pointer_pos: None,
@@ -309,27 +322,18 @@ impl CarumCarviApp {
                                 });
                             }
                             SessionEvent::Frame(fb) => {
-                                if let AppScreen::Connected { frame, image, .. } = &mut app.screen {
-                                    if let Some(rgba) =
-                                        RgbaImage::from_raw(fb.size.width, fb.size.height, fb.rgba.clone())
-                                    {
-                                        let ri = Arc::new(RenderImage::new(smallvec![ImageFrame::new(rgba)]));
-                                        *image = Some(ri);
-                                    }
-                                    *frame = Some(fb);
-                                }
+                                // Coalesce bursts: keep only the newest frame for UI upload.
+                                latest_frame = Some(fb);
                             }
                             SessionEvent::Cursor(next_cursor) => {
                                 if let AppScreen::Connected { cursor, .. } = &mut app.screen {
-                                    *cursor = next_cursor.and_then(|c| {
-                                        let rgba = RgbaImage::from_raw(
+                                    *cursor = next_cursor.and_then(|mut c| {
+                                        let pixels = std::mem::take(&mut c.rgba);
+                                        let ri = rgba_to_bgra_render_image(
                                             u32::from(c.width),
                                             u32::from(c.height),
-                                            c.rgba.clone(),
+                                            pixels,
                                         )?;
-                                        let ri = Arc::new(RenderImage::new(smallvec![
-                                            ImageFrame::new(rgba)
-                                        ]));
                                         Some((c, ri))
                                     });
                                 }
@@ -378,8 +382,22 @@ impl CarumCarviApp {
                         }
                     }
 
+                    if let Some(fb) = latest_frame {
+                        if let AppScreen::Connected {
+                            frame_size, image, ..
+                        } = &mut app.screen
+                        {
+                            *frame_size = Some(fb.size);
+                            if let Some(ri) =
+                                rgba_to_bgra_render_image(fb.size.width, fb.size.height, fb.rgba)
+                            {
+                                *image = Some(ri);
+                            }
+                        }
+                    }
+
                     // Poll local OS clipboard when opt-in sharing is active (every ~250 ms).
-                    if tick_count % 16 == 0 {
+                    if tick_count % 64 == 0 {
                         if let AppScreen::Connected {
                             clipboard_enabled: true,
                             last_local_clipboard,
@@ -673,13 +691,25 @@ impl CarumCarviApp {
         let ch = f32::from(bounds.height);
         let dpr = window.scale_factor();
 
-        let (image, vp, cursor_draw, full_screen, encrypted) = match &mut self.screen {
+        let (
+            image,
+            vp,
+            cursor_draw,
+            full_screen,
+            show_top_controls,
+            is_actual_size,
+            clipboard_enabled,
+            is_mac,
+            encrypted,
+        ) = match &mut self.screen {
             AppScreen::Connected {
                 info,
                 view_mode,
                 pan,
                 full_screen,
-                frame,
+                show_top_controls,
+                clipboard_enabled,
+                frame_size,
                 image,
                 cursor,
                 pointer_pos,
@@ -688,9 +718,8 @@ impl CarumCarviApp {
                 ..
             } => {
                 *last_canvas_size = (cw, ch);
-                let vp = frame
-                    .as_ref()
-                    .map(|fb| Viewport::compute(fb.size, cw, ch, dpr, *view_mode, *pan));
+                let vp = frame_size
+                    .map(|size| Viewport::compute(size, cw, ch, dpr, *view_mode, *pan));
                 *last_viewport = vp;
                 let cursor_draw = cursor.as_ref().zip(*pointer_pos).zip(vp).map(
                     |(((c, ri), (px_x, px_y)), vp)| {
@@ -703,7 +732,17 @@ impl CarumCarviApp {
                         (ri.clone(), left, top, w, h)
                     },
                 );
-                (image.clone(), vp, cursor_draw, *full_screen, info.encrypted)
+                (
+                    image.clone(),
+                    vp,
+                    cursor_draw,
+                    *full_screen,
+                    *show_top_controls,
+                    *view_mode == ViewMode::ActualSize,
+                    *clipboard_enabled,
+                    info.auth_mode == AuthMode::MacLogin,
+                    info.encrypted,
+                )
             }
             _ => unreachable!(),
         };
@@ -769,10 +808,16 @@ impl CarumCarviApp {
                     held_buttons,
                     pointer_pos,
                     cursor,
+                    show_top_controls,
                     ..
                 } = &mut this.screen
                 {
                     *pointer_pos = Some((x, y));
+                    let near_top = y <= 40.0;
+                    if *show_top_controls != near_top {
+                        *show_top_controls = near_top;
+                        cx.notify();
+                    }
                     if let Some((sx, sy, ox, oy)) = *dragging_pan {
                         *pan = (ox + (x - sx), oy + (y - sy));
                         cx.notify();
@@ -900,30 +945,142 @@ impl CarumCarviApp {
                         .child("Unencrypted"),
                 )
             })
-            .when(full_screen, |el| {
+            .when(show_top_controls || full_screen, |el| {
                 el.child(
                     div()
                         .absolute()
-                        .top(px(8.0))
+                        .top(px(6.0))
                         .left(px(0.0))
                         .right(px(0.0))
                         .flex()
                         .justify_center()
-                        .child(
-                            Button::new("exit-fullscreen")
-                                .outline()
-                                .compact()
-                                .label("Exit Full Screen")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    window.toggle_fullscreen();
-                                    if let AppScreen::Connected { full_screen, .. } =
-                                        &mut this.screen
-                                    {
-                                        *full_screen = false;
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
+                        .when(show_top_controls, |bar| {
+                            bar.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(6.0))
+                                    .py(px(4.0))
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .rounded_md()
+                                    .child(
+                                        Button::new("top-fit-toggle")
+                                            .ghost()
+                                            .compact()
+                                            .label(if is_actual_size { "Fit" } else { "Actual Size" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let AppScreen::Connected {
+                                                    view_mode, pan, ..
+                                                } = &mut this.screen
+                                                {
+                                                    *view_mode = if *view_mode == ViewMode::Fit {
+                                                        ViewMode::ActualSize
+                                                    } else {
+                                                        ViewMode::Fit
+                                                    };
+                                                    *pan = (0.0, 0.0);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("top-clipboard-toggle")
+                                            .ghost()
+                                            .compact()
+                                            .label(if clipboard_enabled {
+                                                "Clipboard ✓"
+                                            } else {
+                                                "Clipboard"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let AppScreen::Connected {
+                                                    clipboard_enabled,
+                                                    last_local_clipboard,
+                                                    ..
+                                                } = &mut this.screen
+                                                {
+                                                    *clipboard_enabled = !*clipboard_enabled;
+                                                    let enabled = *clipboard_enabled;
+                                                    if !enabled {
+                                                        *last_local_clipboard = None;
+                                                    }
+                                                    if let Some(session) = &this.session {
+                                                        session.send(
+                                                            ClientCommand::SetClipboardSharing(
+                                                                enabled,
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(is_mac, |row| {
+                                        row.child(
+                                            Button::new("top-cmd-tab")
+                                                .ghost()
+                                                .compact()
+                                                .label("Cmd–Tab")
+                                                .on_click(cx.listener(|this, _, _, _| {
+                                                    if let Some(session) = &this.session {
+                                                        session
+                                                            .send(ClientCommand::SendCommandTab);
+                                                    }
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("top-fullscreen")
+                                            .ghost()
+                                            .compact()
+                                            .label(if full_screen {
+                                                "Exit Full Screen"
+                                            } else {
+                                                "Full Screen"
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                window.toggle_fullscreen();
+                                                if let AppScreen::Connected {
+                                                    full_screen, ..
+                                                } = &mut this.screen
+                                                {
+                                                    *full_screen = !*full_screen;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("top-disconnect")
+                                            .ghost()
+                                            .compact()
+                                            .label("Disconnect")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.cancel_or_disconnect(window, cx);
+                                            })),
+                                    ),
+                            )
+                        })
+                        .when(!show_top_controls && full_screen, |bar| {
+                            bar.child(
+                                Button::new("exit-fullscreen-pill")
+                                    .outline()
+                                    .compact()
+                                    .label("Exit Full Screen (F11)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        window.toggle_fullscreen();
+                                        if let AppScreen::Connected { full_screen, .. } =
+                                            &mut this.screen
+                                        {
+                                            *full_screen = false;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
                 )
             })
     }
@@ -1025,6 +1182,8 @@ fn main() {
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.bind_keys([
             KeyBinding::new("escape", CancelAction, None),
+            KeyBinding::new("f11", ToggleFullScreen, None),
+            KeyBinding::new("alt-enter", ToggleFullScreen, None),
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
         ]);

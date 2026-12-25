@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "carumcarvi"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "carumcarvi-session",
  "gpui",
@@ -641,14 +641,14 @@ dependencies = [
 
 [[package]]
 name = "carumcarvi-hevc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "carumcarvi-session"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aes 0.8.4",
  "carumcarvi-hevc",

@@ -3,55 +3,436 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>CarumCarvi</title>
+  <meta name="description" content="A new VNC client implementation with seamless support for macOS Screen Sharing.">
+  <meta property="og:title" content="CarumCarvi">
+  <meta property="og:description" content="A new VNC client implementation with seamless support for macOS Screen Sharing.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://carumcarvi.101application.com/">
+  <meta property="og:image" content="https://carumcarvi.101application.com/og-image.png">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <style>
     :root {
       color-scheme: light dark;
+
+      --bg-light: #faf9f7;
+      --bg-dark: #141312;
+      --surface-light: #f2efea;
+      --surface-dark: #1c1a18;
+      --text-light: #1f1b18;
+      --text-dark: #efeae4;
+      --muted-light: #645950;
+      --muted-dark: #a69a8e;
+      --border-light: #e2dcd4;
+      --border-dark: #2c2824;
+      --accent-light: #6e523e;
+      --accent-dark: #b8987c;
+      --accent-fg-light: #faf9f7;
+      --accent-fg-dark: #181411;
+
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --border: var(--border-light);
+      --accent: var(--accent-light);
+      --accent-fg: var(--accent-fg-light);
     }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --border: var(--border-dark);
+        --accent: var(--accent-dark);
+        --accent-fg: var(--accent-fg-dark);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --accent-fg: light-dark(var(--accent-fg-light), var(--accent-fg-dark));
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+
     html, body {
-      height: 100%;
       margin: 0;
+      min-height: 100%;
     }
+
     body {
       display: grid;
-      place-items: center;
-      font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-      font-size: 1rem;
+      grid-template-rows: 1fr auto;
+      min-height: 100vh;
+      min-height: 100dvh;
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      font-size: 16px;
       line-height: 1.5;
-      color: CanvasText;
-      background: Canvas;
+      -webkit-font-smoothing: antialiased;
     }
+
     main {
+      width: 100%;
+      max-width: 46rem;
+      margin: 0 auto;
+      padding: clamp(3rem, 9vh, 6rem) 1.5rem 3rem;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 2.5rem;
+    }
+
+    .intro {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 1rem;
+    }
+
+    .identity {
+      display: flex;
+      align-items: center;
+      gap: 0.9rem;
+    }
+
+    .icon {
+      width: 3rem;
+      height: 3rem;
+      display: block;
+      flex-shrink: 0;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: clamp(1.9rem, 4vw, 2.5rem);
+      font-weight: 600;
+      letter-spacing: -0.03em;
+      line-height: 1.1;
+    }
+
+    .description {
+      margin: 0;
+      max-width: 34rem;
+      color: var(--muted);
+      font-size: clamp(1.02rem, 2vw, 1.15rem);
+      line-height: 1.55;
+      letter-spacing: -0.005em;
+    }
+
+    .downloads {
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+    }
+
+    .primary-action {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 0.65rem;
+      align-self: flex-start;
+      padding: 0.72rem 1.25rem;
+      background-color: var(--accent);
+      color: var(--accent-fg);
+      text-decoration: none;
+      font-weight: 500;
+      font-size: 0.96rem;
+      border-radius: 6px;
+      transition: opacity 120ms ease;
+    }
+
+    .primary-action:hover {
+      opacity: 0.9;
+    }
+
+    .primary-action:focus-visible,
+    .platform-link:focus-visible,
+    footer a:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 3px;
+    }
+
+    .primary-meta {
+      font-size: 0.84rem;
+      font-weight: 400;
+      opacity: 0.84;
+    }
+
+    .platform-table {
+      width: 100%;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .platform-row {
+      display: grid;
+      grid-template-columns: minmax(7rem, 1fr) auto auto auto;
+      align-items: center;
+      gap: 1.25rem;
+      padding: 0.8rem 0;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.94rem;
+    }
+
+    .platform-name {
+      font-weight: 500;
+      color: var(--text);
+    }
+
+    .platform-arch,
+    .platform-size {
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      font-size: 0.88rem;
+      white-space: nowrap;
+    }
+
+    .platform-link {
+      color: var(--accent);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+      text-decoration-thickness: 1px;
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    .platform-link:hover {
+      color: var(--text);
+    }
+
+    .version-line {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.84rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    footer {
+      width: 100%;
+      max-width: 46rem;
+      margin: 0 auto;
+      padding: 1.5rem 1.5rem 2.25rem;
+      border-top: 1px solid var(--border);
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      justify-content: center;
-      gap: 0.75rem;
-      padding: 1rem;
+      justify-content: space-between;
+      gap: 0.75rem 1.5rem;
+      font-size: 0.85rem;
+      color: var(--muted);
     }
-    img {
-      width: 2rem;
-      height: 2rem;
-      display: block;
+
+    footer nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 1.25rem;
     }
-    h1 {
-      margin: 0;
-      font-size: 1.125rem;
-      font-weight: 600;
-      letter-spacing: -0.01em;
+
+    footer a {
+      color: var(--muted);
+      text-decoration: none;
     }
-    a {
-      color: LinkText;
+
+    footer a:hover {
+      color: var(--text);
       text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+
+    @media (max-width: 540px) {
+      main {
+        padding: 2.5rem 1.25rem 2rem;
+        gap: 2rem;
+      }
+
+      .primary-action {
+        width: 100%;
+        justify-content: space-between;
+      }
+
+      .platform-row {
+        grid-template-columns: auto 1fr auto;
+        grid-template-rows: auto auto;
+        gap: 0.15rem 0.35rem;
+        padding: 0.75rem 0;
+      }
+
+      .platform-name {
+        grid-column: 1 / 3;
+        grid-row: 1;
+      }
+
+      .platform-link {
+        grid-column: 3;
+        grid-row: 1 / 3;
+        align-self: center;
+      }
+
+      .platform-arch {
+        grid-column: 1;
+        grid-row: 2;
+      }
+
+      .platform-size {
+        grid-column: 2;
+        grid-row: 2;
+      }
+
+      .platform-size::before {
+        content: "· ";
+      }
+
+      footer {
+        padding: 1.25rem 1.25rem 2rem;
+      }
     }
   </style>
 </head>
 <body>
   <main>
-    <img src="favicon.svg" alt="" width="32" height="32">
-    <h1>CarumCarvi</h1>
-    <a href="https://github.com/earmer/CarumCarvi/releases/latest">Download</a>
+    <header class="intro">
+      <div class="identity">
+        <img class="icon" src="favicon.svg" alt="" width="48" height="48" fetchpriority="high">
+        <h1>CarumCarvi</h1>
+      </div>
+      <p class="description">A new VNC client implementation with seamless support for macOS Screen Sharing.</p>
+    </header>
+
+    <section class="downloads" aria-label="Downloads">
+      <a id="primary-download" class="primary-action" href="https://github.com/earmer/CarumCarvi/releases/download/v0.1.4/carumcarvi-0.1.4-windows-x64.zip" hidden>
+        <span id="primary-label">Download</span>
+        <span id="primary-meta" class="primary-meta"></span>
+      </a>
+
+      <div id="platform-table" class="platform-table" role="list">
+        <div class="platform-row" role="listitem" data-platform="windows">
+          <span class="platform-name">Windows</span>
+          <span class="platform-arch">x64 · zip</span>
+          <span class="platform-size">9.2 MB</span>
+          <a class="platform-link" href="https://github.com/earmer/CarumCarvi/releases/download/v0.1.4/carumcarvi-0.1.4-windows-x64.zip" download>Download</a>
+        </div>
+        <div class="platform-row" role="listitem" data-platform="macos">
+          <span class="platform-name">macOS</span>
+          <span class="platform-arch">arm64 · tar.gz</span>
+          <span class="platform-size">7.6 MB</span>
+          <a class="platform-link" href="https://github.com/earmer/CarumCarvi/releases/download/v0.1.4/carumcarvi-0.1.4-macos-arm64.tar.gz" download>Download</a>
+        </div>
+        <div class="platform-row" role="listitem" data-platform="linux">
+          <span class="platform-name">Linux</span>
+          <span class="platform-arch">x64 · tar.gz</span>
+          <span class="platform-size">9.5 MB</span>
+          <a class="platform-link" href="https://github.com/earmer/CarumCarvi/releases/download/v0.1.4/carumcarvi-0.1.4-linux-x64.tar.gz" download>Download</a>
+        </div>
+      </div>
+
+      <p id="version-line" class="version-line">v0.1.4</p>
+    </section>
   </main>
+
+  <footer>
+    <span>CarumCarvi</span>
+    <nav aria-label="Links">
+      <a href="https://github.com/earmer/CarumCarvi">GitHub</a>
+      <a href="https://github.com/earmer/CarumCarvi/releases">Releases</a>
+      <a href="https://github.com/earmer/CarumCarvi/blob/main/LICENSE">License</a>
+    </nav>
+  </footer>
+
+  <script>
+    (function () {
+      function detectPlatform() {
+        const ua = (navigator.userAgent || '').toLowerCase();
+        const hint = (navigator.userAgentData && navigator.userAgentData.platform || '').toLowerCase();
+        const isMobile = /android|iphone|ipad|ipod|mobile/.test(ua);
+        if (isMobile) return null;
+        if (hint.includes('win') || ua.includes('windows')) return 'windows';
+        if (hint.includes('mac') || ua.includes('macintosh')) return 'macos';
+        if (hint.includes('linux') || ua.includes('linux')) return 'linux';
+        return null;
+      }
+
+      function render(data) {
+        const table = document.getElementById('platform-table');
+        const versionLine = document.getElementById('version-line');
+        const primary = document.getElementById('primary-download');
+        const primaryLabel = document.getElementById('primary-label');
+        const primaryMeta = document.getElementById('primary-meta');
+        if (!data || !Array.isArray(data.downloads) || !table) return;
+
+        versionLine.textContent = data.version;
+
+        const detected = detectPlatform();
+        const match = detected && data.downloads.find(function (d) { return d.id === detected; });
+
+        if (match) {
+          primary.href = match.url;
+          primary.setAttribute('download', '');
+          primaryLabel.textContent = 'Download for ' + match.os;
+          primaryMeta.textContent = match.arch + ' · ' + match.size_label;
+          primary.hidden = false;
+        } else {
+          primary.hidden = true;
+        }
+
+        const ordered = match
+          ? data.downloads.filter(function (d) { return d.id !== match.id; })
+          : data.downloads;
+
+        table.innerHTML = '';
+        ordered.forEach(function (d) {
+          const row = document.createElement('div');
+          row.className = 'platform-row';
+          row.setAttribute('role', 'listitem');
+          row.dataset.platform = d.id;
+
+          const name = document.createElement('span');
+          name.className = 'platform-name';
+          name.textContent = d.os;
+
+          const arch = document.createElement('span');
+          arch.className = 'platform-arch';
+          arch.textContent = d.arch + ' · ' + d.format;
+
+          const size = document.createElement('span');
+          size.className = 'platform-size';
+          size.textContent = d.size_label;
+
+          const link = document.createElement('a');
+          link.className = 'platform-link';
+          link.href = d.url;
+          link.setAttribute('download', '');
+          link.textContent = 'Download';
+
+          row.append(name, arch, size, link);
+          table.appendChild(row);
+        });
+      }
+
+      fetch('release.json', { cache: 'no-cache' })
+        .then(function (res) { return res.ok ? res.json() : null; })
+        .then(render)
+        .catch(function () {});
+    })();
+  </script>
 </body>
 </html>

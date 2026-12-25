@@ -1,0 +1,33 @@
+{
+  "version": "v0.1.4",
+  "released_at": "2026-12-25",
+  "downloads": [
+    {
+      "id": "windows",
+      "os": "Windows",
+      "arch": "x64",
+      "format": "zip",
+      "size_bytes": 9218419,
+      "size_label": "9.2 MB",
+      "url": "https://github.com/earmer/CarumCarvi/releases/download/v0.1.4/carumcarvi-0.1.4-windows-x64.zip"
+    },
+    {
+      "id": "macos",
+      "os": "macOS",
+      "arch": "arm64",
+      "format": "tar.gz",
+      "size_bytes": 7611928,
+      "size_label": "7.6 MB",
+      "url": "https://github.com/earmer/CarumCarvi/releases/download/v0.1.4/carumcarvi-0.1.4-macos-arm64.tar.gz"
+    },
+    {
+      "id": "linux",
+      "os": "Linux",
+      "arch": "x64",
+      "format": "tar.gz",
+      "size_bytes": 9487945,
+      "size_label": "9.5 MB",
+      "url": "https://github.com/earmer/CarumCarvi/releases/download/v0.1.4/carumcarvi-0.1.4-linux-x64.tar.gz"
+    }
+  ]
+}

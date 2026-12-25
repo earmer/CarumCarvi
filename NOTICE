@@ -1,0 +1,41 @@
+CarumCarvi
+Copyright (C) 2026 CarumCarvi contributors
+
+CarumCarvi is licensed under the GNU Affero General Public License, version 3
+or later (AGPL-3.0-or-later). See LICENSE for the full text.
+
+Third-party notices and adapted source:
+
+1. MacCanvas
+   Source: https://github.com/false00/maccanvas
+   Inspected revision: 8084ba46b7a78268cd9f325cfcb7fb11f7395b88
+   License: AGPL-3.0-or-later
+   Modifications in CarumCarvi:
+   - Extracted portable RFB protocol, authentication, framebuffer, geometry,
+     input, compression, and clipboard modules into crates/carumcarvi-session.
+   - Adapted the Apple High Performance (HPS) transport, control channel,
+     SRTP/SRTCP handling, media offer negotiation, RTP assembly, cursor, and
+     pasteboard modules, removing Slint, Windows Credential Manager, Win32,
+     audio, file transfer, drag-and-drop, and auto-updater dependencies.
+   - Adapted native-hevc into crates/carumcarvi-hevc to build portably on
+     macOS arm64, Linux x64, and Windows x64 with a scalar BT.709 color path
+     on non-x86_64 targets.
+
+2. iShareScreen
+   Source: https://github.com/renegadelink/iShareScreen
+   Source revision: 9ab40d3a3151524f954cff9d6239d891197c1705
+   License: AGPL-3.0-or-later
+   Retained notice: licenses/ISHARESCREEN-NOTICE.txt
+
+3. libde265 (vendored in crates/carumcarvi-hevc/vendor/libde265)
+   Source: https://github.com/strukturag/libde265
+   Version: 1.1.3
+   License: LGPL-3.0-or-later
+   Retained license: licenses/LIBDE265-COPYING.txt
+
+4. GPUI / GPUI Component
+   GPUI: https://gpui.rs
+   GPUI Component: https://github.com/longbridge/gpui-kit (Apache-2.0)
+
+Corresponding source for CarumCarvi is available at:
+https://github.com/earmer/CarumCarvi

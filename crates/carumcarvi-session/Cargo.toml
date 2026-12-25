@@ -1,0 +1,24 @@
+[package]
+name = "carumcarvi-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Headless VNC (RFB) and Apple High Performance session library for CarumCarvi"
+
+[features]
+default = ["hps"]
+hps = ["dep:carumcarvi-hevc"]
+
+[dependencies]
+aes = { version = "0.8", features = ["zeroize"] }
+carumcarvi-hevc = { path = "../carumcarvi-hevc", optional = true }
+crypto-bigint = { version = "0.7", features = ["alloc", "zeroize"] }
+des = { version = "0.8", features = ["zeroize"] }
+dirs = "6"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+getrandom = "0.3"
+md-5 = "0.10"
+thiserror = "2"
+zeroize = { version = "1", features = ["derive"] }
+zune-jpeg = "0.5"

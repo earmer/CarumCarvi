@@ -1,0 +1,19 @@
+[package]
+name = "carumcarvi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "General desktop VNC viewer with first-class macOS Screen Sharing support"
+
+[[bin]]
+name = "carumcarvi"
+path = "src/main.rs"
+
+[dependencies]
+carumcarvi-session = { path = "../carumcarvi-session" }
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["runtime_shaders"] }
+gpui-component = "1.1"
+image = { version = "0.25", default-features = false }
+smallvec = "1"

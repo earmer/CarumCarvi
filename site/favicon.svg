@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="CarumCarvi">
+  <!-- Right side face (deeper caraway brown, seamless extruded slab edge) -->
+  <path fill="#5C4535" d="M38.5 9.3 L42.4 10.4 C45.7 11.3 48 14.1 48 17.4 L48 46.6 C48 49.9 45.7 52.7 42.4 53.6 L38.5 54.7 Z"/>
+  <!-- Front face (muted caraway brown, upright verticals, slightly shorter left edge) -->
+  <path fill="#8F7159" d="M16 18.0 C16 14.9 18.3 12.2 21.4 11.8 L37.2 9.5 C40.5 9.0 43.2 11.5 43.2 14.9 L43.2 49.1 C43.2 52.5 40.5 55.0 37.2 54.5 L21.4 52.2 C18.3 51.8 16 49.1 16 46.0 Z"/>
+</svg>

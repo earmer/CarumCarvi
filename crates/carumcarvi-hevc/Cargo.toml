@@ -1,0 +1,11 @@
+[package]
+name = "carumcarvi-hevc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Portable statically linked 8-bit HEVC (4:2:0 and 4:4:4) software decoder"
+build = "build.rs"
+
+[build-dependencies]
+cc = { version = "1.2", features = ["parallel"] }
